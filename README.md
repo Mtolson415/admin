@@ -1,11 +1,23 @@
+[![admin — Linux command launcher by Michael Tolson. View source](docs/mt-dark.svg)](./admin)
+
+[Quick start](#use-an-existing-administrator) · [Fedora lab](#fedora-lab-setup) · [Release gates](SECURITY.md#release-gates) · [Development](#development)
+
 # admin
 
-Run a command from a daily Linux account through a separate administrator.
-The launcher preserves the original argument list and uses the host's
-`su` and `sudo` policies. No daemon or shell plugin is required.
+**Keep your daily account out of privileged groups.** Run an individual command through a dedicated administrator using the host’s existing `su` and `sudo` policies.
 
-**0.1.0 preview.** The launcher is independent of the experimental Fedora
-provisioner. The provisioner has not passed live hardware or lockout testing.
+> [!WARNING]
+> **0.1.0 preview** · The optional Fedora provisioner is experimental and has not passed live hardware or lockout testing. You can use the launcher without it.
+
+## How a command runs
+
+| Step | What happens |
+| --- | --- |
+| `admin` | Selects the dedicated account and passes the command and its arguments unchanged. |
+| `su --pty` | Switches to that account in a separate terminal session. |
+| `sudo -k` | Ignores cached credentials and checks the administrator’s policy before running the command. |
+
+The host’s PAM configuration determines whether you need a hardware key. If both steps require a touch, expect two prompts.
 
 ## Use an existing administrator
 
@@ -30,8 +42,7 @@ admin /usr/bin/systemctl status sshd
 
 Use Bash, Zsh or Fish with Linux util-linux su and sudo. The administrator
 must have a usable shell and sudo permissions. Keep the daily account out of
-privileged groups. The launcher requests fresh sudo authentication with -k.
-Expect two prompts if both services enforce hardware presence. A PTY can
+privileged groups. A PTY can
 change buffering and line endings. Use an interactive terminal.
 
 To uninstall, remove only the installed launcher and any manually created
@@ -74,4 +85,6 @@ Run `python3 -B tests.py`. The suite uses simulated su and sudo, temporary
 files and policy checks. CI installs all three caller shells. Hardware
 validation is separate. See [release gates](SECURITY.md#release-gates).
 
-MIT licensed.
+---
+
+**MT.**  ·  [Michael Tolson](https://miketolson.com/)  ·  [GitHub](https://github.com/Mtolson415)  ·  MIT licensed.
