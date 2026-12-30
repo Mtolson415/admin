@@ -1,5 +1,24 @@
 # Security model
 
+> **0.2.0-dev (SecImp branch).** The staged replacement for the 0.1.0 preview is
+> `admind`: a root broker, a touch-only FIDO2 key as the sole administrator, no admin
+> Unix account, no `su`/`sudo` path for humans, and LUKS FIDO2 unlock at boot. See
+> [docs/design.md](docs/design.md), [docs/protocol.md](docs/protocol.md) and
+> [docs/runbook.md](docs/runbook.md). The 0.1.0 launcher and `setup.py` provisioner
+> below are legacy and remain only until the new flow replaces them.
+
+## Touch-only trust anchor
+
+The physical key is the single factor. A stolen key is administrative access until
+it is revoked; keys must be kept physically safe, apart from the machine. PIN and
+built-in user verification are not requested; keys with a configured PIN are refused
+at enrollment. A FIDO2 assertion still proves possession of a non-exportable
+credential over a single-use challenge, so nothing reusable is written to disk or
+left in memory. The LUKS recovery key is a global offline secret: keep it offline,
+apart from the machine, and rotate enrolled keys after any use.
+
+## 0.1.0 legacy launcher
+
 The launcher is a convenience command. Anyone can invoke su and sudo
 directly. A compromised desktop can replace a user-controlled launcher,
 change arguments or prompt for an unexpected touch. A key does not display
