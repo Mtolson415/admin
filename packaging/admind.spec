@@ -9,7 +9,7 @@ URL:            https://github.com/Mtolson415/admin
 Source0:        %{name}-%{version}.tar.gz
 BuildArch:      noarch
 
-Requires:       python3
+Requires:       python3 >= 3.10
 Requires:       python3-fido2
 Requires:       systemd
 Requires:       cryptsetup
@@ -38,6 +38,7 @@ find %{buildroot}/usr/lib/admind -type d -name __pycache__ -prune -exec rm -rf {
 find %{buildroot}/usr/lib/admind -name '*.pyc' -delete
 install -d %{buildroot}/usr/libexec %{buildroot}/usr/local/bin %{buildroot}%{_docdir}/admind
 install -d %{buildroot}%{_docdir}/admind/docs
+install -d %{buildroot}%{_licensedir}/%{name}
 for name in broker keys luks recover doctor; do
 cat > %{buildroot}/usr/libexec/admind-$name <<EOF
 #!/usr/bin/python3 -I
@@ -67,8 +68,9 @@ if __name__ == "__main__":
     sys.exit(main())
 EOF
 chmod 0755 %{buildroot}/usr/local/bin/admin
-install -m 0644 README.md SECURITY.md CHANGELOG.md LICENSE %{buildroot}%{_docdir}/admind/
-install -m 0644 docs/design.md docs/protocol.md docs/runbook.md docs/virtual-key-testing.md %{buildroot}%{_docdir}/admind/docs/
+install -m 0644 README.md SECURITY.md CHANGELOG.md %{buildroot}%{_docdir}/admind/
+install -m 0644 LICENSE %{buildroot}%{_licensedir}/%{name}/LICENSE
+install -m 0644 docs/*.md %{buildroot}%{_docdir}/admind/docs/
 
 %files
 /usr/lib/admind
@@ -79,6 +81,7 @@ install -m 0644 docs/design.md docs/protocol.md docs/runbook.md docs/virtual-key
 /usr/libexec/admind-doctor
 /usr/libexec/admind-provision
 /usr/local/bin/admin
+%license %{_licensedir}/%{name}/LICENSE
 %{_docdir}/admind
 
 %changelog
