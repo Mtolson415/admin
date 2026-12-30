@@ -127,6 +127,8 @@ def normalize_begin(message):
     """Validate a begin message and return its normalized execution fields."""
     if not isinstance(message, dict) or message.get("type") != "begin":
         raise ProtocolError("bad_request", "expected begin message")
+    if set(message) - {"type", "v", "action", "argv", "cwd", "env", "tty", "rows", "cols"}:
+        raise ProtocolError("bad_request", "begin message has unexpected fields")
     if message.get("v") != VERSION:
         raise ProtocolError("bad_request", "unsupported protocol version")
     if message.get("action") != "exec":

@@ -74,6 +74,7 @@ class Validation(unittest.TestCase):
     def test_rejects_bad_begin(self):
         cases = [
             ({"type": "nope"}, "bad_request"),
+            ({**sample_begin(), "extra": 1}, "bad_request"),
             ({**sample_begin(), "v": 2}, "bad_request"),
             ({**sample_begin(), "action": "shell"}, "unknown_action"),
             ({**sample_begin(), "argv": []}, "bad_request"),
