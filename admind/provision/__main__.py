@@ -1,4 +1,4 @@
-"""admind-provision: plan, apply, and restore the Fedora provisioning."""
+"""admind-provision: plan, apply, restore, upgrade, and uninstall the Fedora provisioning."""
 
 import argparse
 import sys
@@ -18,6 +18,11 @@ def build_parser():
         cmd.add_argument("--user", required=True, help="regular account that will call the broker")
         cmd.add_argument("--keys", type=int, default=1, help="number of FIDO2 keys to enroll")
     sub.add_parser("restore", help="roll back an aborted provisioning transaction")
+    sub.add_parser("upgrade", help="reinstall admind broker files/units in place, preserving keys")
+    sub.add_parser(
+        "uninstall",
+        help="remove admind and restore the original admin configuration (keeps LUKS keyslots)",
+    )
     return parser
 
 
@@ -35,15 +40,38 @@ def main(argv=None):
             provisioner.restore()
             print("Original configuration restored from provisioning state.")
             return 0
-        print(
-            "This will install admind, lock root, remove human administrative access,\n"
-            "and enroll FIDO2 keys. Use a disposable VM until the hardware checklist passes."
-        )
-        if input("Type APPLY to continue: ") != "APPLY":
-            print("Aborted.")
+        if args.action == "apply":
+            print(
+                "This will install admind, lock root, remove human administrative access,\n"
+                "and enroll FIDO2 keys. Use a disposable VM until the hardware checklist passes."
+            )
+            if input("Type APPLY to continue: ") != "APPLY":
+                print("Aborted.")
+                return 1
+            result = provisioner.apply(args.user, key_count=args.keys)
+            print("Provisioning committed.")
+        elif args.action == "upgrade":
+            print("This will replace admind files and restart admind.service; credentials stay.")
+            if input("Type UPGRADE to continue: ") != "UPGRADE":
+                print("Aborted.")
+                return 1
+            provisioner.upgrade()
+            print("Upgrade committed.")
+            return 0
+        elif args.action == "uninstall":
+            print(
+                "This removes admind, restores root password/groups/setuid admin access and\n"
+                "the sshd/GRUB changes, and KEEPS the FIDO2/recovery LUKS keyslots. Old LUKS\n"
+                "keyslots wiped at provisioning time are not restored."
+            )
+            if input("Type UNINSTALL to continue: ") != "UNINSTALL":
+                print("Aborted.")
+                return 1
+            result = provisioner.uninstall()
+            print("Uninstalled admind. LUKS keyslots kept: " + ", ".join(result["luks_slots_kept"]))
+            return 0
+        else:  # pragma: no cover - argparse enforces choices
             return 1
-        result = provisioner.apply(args.user, key_count=args.keys)
-        print("Provisioning committed.")
         for line in result["checklist"]:
             print(f"  [ ] {line}")
         return 0

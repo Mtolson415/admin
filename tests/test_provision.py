@@ -11,6 +11,21 @@ from admind.provision.base import ProvisionError, Provisioner, Transaction, roll
 from admind.provision.fedora import FedoraAdapter
 
 
+def default_lsblk():
+    return {"blockdevices": [{
+        "name": "/dev/nvme0n1", "kname": "/dev/nvme0n1", "type": "disk", "fstype": None,
+        "mountpoints": [None],
+        "children": [{
+            "name": "/dev/nvme0n1p3", "kname": "/dev/nvme0n1p3", "type": "part",
+            "fstype": "crypto_LUKS", "mountpoints": [None],
+            "children": [{
+                "name": "/dev/mapper/luks-1234", "kname": "dm-0", "type": "crypt",
+                "fstype": "btrfs", "mountpoints": ["/"],
+            }],
+        }],
+    }]}
+
+
 class Result:
     def __init__(self, returncode, stdout="", stderr=""):
         self.returncode = returncode
@@ -24,12 +39,15 @@ class FakeSystem:
     def __init__(self, root):
         self.root = Path(root)
         self.calls = []
-        self.root_locked = False
+        self.root_status = "P"
+        self.selinux_mismatches = []
+        self.restorecon_calls = []
         self.slots = {"0": {"type": "luks2"}, "1": {"type": "luks2"}}
         self.tokens = {"0": {"type": "luks2", "keyslots": ["0"]}}
         self.next_slot = 2
         self.recovery_key = "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE-FFFFF"
         self.fido2_enrollments = 0
+        self.fail_fido2_enroll = False
         self.wiped = []
         self.fail_wipe = set()
         self.broker_active = False
@@ -40,6 +58,17 @@ class FakeSystem:
         self.fail_self_test = False
         self.fail_grub = False
         self.grub_password_input = None
+        self.broker_restarts = 0
+        self.fail_broker_restart = False
+        self.lsblk_data = default_lsblk()
+
+    @property
+    def root_locked(self):
+        return self.root_status in ("L", "LK")
+
+    @root_locked.setter
+    def root_locked(self, value):
+        self.root_status = "L" if value else "P"
 
     def _p(self, path):
         return self.root / str(path).lstrip("/")
@@ -58,11 +87,14 @@ class FakeSystem:
             if self.fail_self_test:
                 return self._ok(["runuser"], check, code=1, err="touch failed")
             return self._ok(["runuser"], check, out=f"{self.uid}\n")
-        if cmd == "findmnt":
-            return self._ok(argv, check, out="/dev/mapper/luks-1234\n")
+        if cmd == "lsblk":
+            return self._ok(argv, check, out=json.dumps(self.lsblk_data))
+        if cmd == "restorecon":
+            self.restorecon_calls.append(argv)
+            if "-n" in args:
+                return self._ok(argv, check, out="\n".join(self.selinux_mismatches) + ("\n" if self.selinux_mismatches else ""))
+            return self._ok(argv, check)
         if cmd == "cryptsetup":
-            if args[0] == "status":
-                return self._ok(argv, check, out="device:  /dev/nvme0n1p3\n")
             if args[0] == "isLuks":
                 return self._ok(argv, check)
             if args[0] == "luksDump":
@@ -74,6 +106,8 @@ class FakeSystem:
                     return self._ok(argv, check)
                 return self._ok(argv, check, code=2, err="No key available with this passphrase.")
         if cmd == "systemd-cryptenroll":
+            if "--fido2-device=auto" in args and self.fail_fido2_enroll:
+                return self._ok(argv, check, code=1, err="enrollment failed")
             if "--fido2-device=auto" in args:
                 self.slots[str(self.next_slot)] = {"type": "systemd-fido2"}
                 self.tokens[str(self.next_slot)] = {"type": "systemd-fido2", "keyslots": [str(self.next_slot)]}
@@ -96,13 +130,15 @@ class FakeSystem:
                 return self._ok(argv, check)
         if cmd == "passwd":
             if args == ["-S", "root"]:
-                state = "L" if self.root_locked else "P"
-                return self._ok(argv, check, out=f"root {state} 2026-01-01 0 99999 7 -1\n")
+                return self._ok(argv, check, out=f"root {self.root_status} 2026-01-01 0 99999 7 -1\n")
             if args == ["-l", "root"]:
-                self.root_locked = True
+                self.root_status = "L"
                 return self._ok(argv, check, out="passwd: password changed.\n")
             if args == ["-u", "root"]:
-                self.root_locked = False
+                self.root_status = "P"
+                return self._ok(argv, check)
+            if args == ["-d", "root"]:
+                self.root_status = "NP"
                 return self._ok(argv, check)
         if cmd == "gpasswd":
             return self._modify_group(argv, check, args[2], args[1], add=args[0] == "-a")
@@ -158,6 +194,12 @@ class FakeSystem:
         if args[:2] == ["disable", "--now"] or args[:1] == ["disable"]:
             self.broker_active = False
             return self._ok(argv, check)
+        if args[:1] == ["restart"]:
+            if self.fail_broker_restart:
+                return self._ok(argv, check, code=1, err="restart failed")
+            self.broker_restarts += 1
+            self.broker_active = True
+            return self._ok(argv, check)
         if args[:1] == ["try-reload-or-restart"]:
             self.sshd_reloads += 1
             return self._ok(argv, check)
@@ -190,7 +232,10 @@ class ProvisionTestBase(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.system = FakeSystem(self.root)
         self._seed_files()
-        self.adapter = FedoraAdapter(root=str(self.root), runner=self.system, euid=0)
+        self.adapter = FedoraAdapter(
+            root=str(self.root), runner=self.system, euid=0,
+            which=lambda name: f"/usr/bin/{name}", fido2_available=lambda: True,
+        )
         self.collected = []
         self.enroller = self._enroll
 
@@ -344,14 +389,14 @@ class PreflightTests(ProvisionTestBase):
         self._write("/etc/fedora-release", "Fedora release 45\n")
         with self.assertRaises(ProvisionError):
             Provisioner(FedoraAdapter(root=str(self.root), runner=self.system, euid=1000)).plan("alice")
-        self.system.calls.clear()
-        original = self.system.__call__
-
-        def non_mapper(argv, **kwargs):
-            if argv and argv[0] == "findmnt":
-                return Result(0, "/dev/nvme0n1p3\n", "")
-            return original(argv, **kwargs)
-        adapter = FedoraAdapter(root=str(self.root), runner=non_mapper, euid=0)
+        self.system.lsblk_data = {"blockdevices": [{
+            "name": "/dev/nvme0n1p3", "kname": "/dev/nvme0n1p3", "type": "part",
+            "fstype": "ext4", "mountpoints": ["/"],
+        }]}
+        adapter = FedoraAdapter(
+            root=str(self.root), runner=self.system, euid=0,
+            which=lambda name: f"/usr/bin/{name}", fido2_available=lambda: True,
+        )
         with self.assertRaises(ProvisionError) as ctx:
             Provisioner(adapter).plan("alice")
         self.assertIn("LUKS", str(ctx.exception))
@@ -497,6 +542,192 @@ class RestoreTests(ProvisionTestBase):
     def test_rollback_requires_manifest(self):
         with self.assertRaises(ProvisionError):
             rollback(self.adapter, self.root / "nope")
+
+
+class StorageAndHardeningTests(ProvisionTestBase):
+    def _lvm_tree(self, home_encrypted=True):
+        home = {"name": "/dev/mapper/fedora-home", "kname": "dm-1", "type": "lvm",
+                "fstype": "xfs", "mountpoints": ["/home"]}
+        return {"blockdevices": [{
+            "name": "/dev/nvme0n1", "kname": "/dev/nvme0n1", "type": "disk", "fstype": None,
+            "mountpoints": [None], "children": [{
+                "name": "/dev/nvme0n1p2", "kname": "/dev/nvme0n1p2", "type": "part",
+                "fstype": "vfat", "mountpoints": ["/boot/efi"],
+                "children": [],
+            }, {
+                "name": "/dev/nvme0n1p3", "kname": "/dev/nvme0n1p3", "type": "part",
+                "fstype": "crypto_LUKS", "mountpoints": [None], "children": [{
+                    "name": "/dev/mapper/luks-1234", "kname": "dm-0", "type": "crypt",
+                    "fstype": "LVM2_member", "mountpoints": [None], "children": [{
+                        "name": "/dev/mapper/fedora-root", "kname": "dm-1", "type": "lvm",
+                        "fstype": "btrfs", "mountpoints": ["/"], "children": [],
+                    }, home],
+                }],
+            }],
+        }]}
+
+    def test_luks_discovery_walks_lvm_on_luks(self):
+        self.system.lsblk_data = self._lvm_tree()
+        self.assertEqual(self.adapter.luks_device(), "/dev/nvme0n1p3")
+        self.adapter.check_storage_encryption()
+        self.adapter.check_swap_hibernation()
+        lines = self._plan()
+        self.assertEqual(self.adapter.luks_device(), "/dev/nvme0n1p3")
+
+    def test_unencrypted_data_volume_is_refused(self):
+        tree = self._lvm_tree()
+        tree["blockdevices"].append({
+            "name": "/dev/sdb1", "kname": "sdb1", "type": "part", "fstype": "ext4",
+            "mountpoints": ["/srv"], "children": [],
+        })
+        self.system.lsblk_data = tree
+        with self.assertRaises(ProvisionError) as ctx:
+            self.adapter.check_storage_encryption()
+        self.assertIn("/srv", str(ctx.exception))
+
+    def test_unencrypted_swap_under_lvm_is_refused(self):
+        self._write("/proc/swaps", "Filename Type Size Used Priority\n/dev/dm-9 partition 1 0 -2\n")
+        with self.assertRaises(ProvisionError) as ctx:
+            self.adapter.check_swap_hibernation()
+        self.assertIn("unencrypted swap", str(ctx.exception))
+        # zram swap is allowed.
+        self._write("/proc/swaps", "Filename Type Size Used Priority\n/dev/zram0 partition 1 0 -2\n")
+        self.adapter.check_swap_hibernation()
+
+    def test_required_tools_and_fido2_preflight(self):
+        adapter = FedoraAdapter(
+            root=str(self.root), runner=self.system, euid=0,
+            which=lambda name: None if name == "cryptsetup" else f"/usr/bin/{name}",
+            fido2_available=lambda: True,
+        )
+        with self.assertRaises(ProvisionError) as ctx:
+            Provisioner(adapter).plan("alice")
+        self.assertIn("cryptsetup", str(ctx.exception))
+        adapter = FedoraAdapter(
+            root=str(self.root), runner=self.system, euid=0,
+            which=lambda name: f"/usr/bin/{name}", fido2_available=lambda: False,
+        )
+        with self.assertRaises(ProvisionError) as ctx:
+            Provisioner(adapter).plan("alice")
+        self.assertIn("python3-fido2", str(ctx.exception))
+
+    def test_apply_relabels_installed_paths(self):
+        self._apply()
+        relabels = [call for call in self.system.restorecon_calls if "-RF" in call]
+        self.assertTrue(relabels, self.system.restorecon_calls)
+        self.assertIn(str(self.root / "usr/local/bin/admin"), relabels[-1])
+        self.assertIn(str(self.root / "etc/systemd/system/admind.service"), relabels[-1])
+
+    def test_offline_doctor_requires_device(self):
+        from admind.doctor import Doctor
+        self._apply()
+        result = Doctor(self.adapter, offline=True, device=None, secure_boot=True).check()
+        self.assertTrue(any("requires --device" in issue for issue in result["issues"]), result)
+        result = Doctor(self.adapter, offline=True, device="/dev/nvme0n1p3", secure_boot=True).check()
+        self.assertEqual(result["issues"], [])
+
+    def test_selinux_drift_is_detected(self):
+        self._apply()
+        self._write("/sys/fs/selinux/enforce", "1\n")
+        from admind.doctor import Doctor
+        self.system.selinux_mismatches = []
+        result = Doctor(self.adapter, offline=True, device="/dev/nvme0n1p3", secure_boot=True).check()
+        self.assertEqual(result["issues"], [])
+        self.system.selinux_mismatches = ["/usr/local/bin/admin has context foo_t, should be bin_t"]
+        result = Doctor(self.adapter, offline=True, device="/dev/nvme0n1p3", secure_boot=True).check()
+        self.assertIn("SELinux label drift", "\n".join(result["issues"]))
+
+    def test_rollback_leaves_no_lock_file_or_directories(self):
+        self.system.fail_grub = True
+        with self.assertRaises(ProvisionError):
+            self._apply()
+        self.assertFalse((self.root / "etc/admind").exists())
+        self.assertFalse((self.root / "var/log/admind").exists())
+        self.assertFalse((self.root / "etc/systemd/system/admind.service").exists())
+        self.assertFalse(list(self.root.rglob("*.lock")))
+
+    def test_rollback_restores_passwordless_root(self):
+        self.system.root_status = "NP"
+        self.system.fail_grub = True
+        with self.assertRaises(ProvisionError):
+            self._apply()
+        self.assertEqual(self.system.root_status, "NP")
+        self.assertTrue(any(call[0][:3] == ["passwd", "-d", "root"] for call in self.system.calls))
+        self.assertFalse(any(call[0][:3] == ["passwd", "-u", "root"] for call in self.system.calls))
+
+    def test_rollback_keeps_already_locked_root_locked(self):
+        self.system.root_status = "LK"
+        self.system.fail_grub = True
+        with self.assertRaises(ProvisionError):
+            self._apply()
+        self.assertEqual(self.system.root_status, "LK")
+        self.assertFalse(any(call[0][:2] == ["passwd", "-l"] or call[0][:2] == ["passwd", "-u"]
+                             or call[0][:2] == ["passwd", "-d"] for call in self.system.calls))
+
+
+class UpgradeUninstallTests(ProvisionTestBase):
+    def test_upgrade_reinstalls_files_and_keeps_credentials(self):
+        self._apply()
+        config_before = (self.root / "etc/admind/config.json").read_bytes()
+        registry_before = (self.root / "etc/admind/credentials.json").read_bytes()
+        broker_file = self.root / "usr/lib/admind/admind/broker.py"
+        broker_file.write_text("# broken\n")
+        result = Provisioner(self.adapter, console=self._console()).upgrade()
+        self.assertTrue(result["restarted"])
+        self.assertNotEqual(broker_file.read_text(), "# broken\n")
+        self.assertEqual((self.root / "etc/admind/config.json").read_bytes(), config_before)
+        self.assertEqual((self.root / "etc/admind/credentials.json").read_bytes(), registry_before)
+        self.assertEqual(self.system.broker_restarts, 1)
+        self.assertFalse((self.root / "var/lib/admind/upgrade").exists())
+        manifest = json.loads((self.root / "var/lib/admind/provision/manifest.json").read_text())
+        self.assertEqual(manifest["phase"], "committed")
+        self.assertTrue((self.root / "usr/libexec/admind-provision").exists())
+
+    def test_upgrade_failure_rolls_back_previous_files(self):
+        self._apply()
+        wrapper = self.root / "usr/local/bin/admin"
+        wrapper.write_text("old wrapper\n")
+        self.system.fail_broker_restart = True
+        with self.assertRaises(ProvisionError) as ctx:
+            Provisioner(self.adapter, console=self._console()).upgrade()
+        self.assertIn("rolled back", str(ctx.exception))
+        self.assertEqual(wrapper.read_text(), "old wrapper\n")
+        self.assertFalse((self.root / "var/lib/admind/upgrade").exists())
+        manifest = json.loads((self.root / "var/lib/admind/provision/manifest.json").read_text())
+        self.assertEqual(manifest["phase"], "committed")
+        self.assertTrue(self.adapter.registry().active())
+
+    def test_upgrade_requires_committed_state(self):
+        with self.assertRaises(ProvisionError):
+            Provisioner(self.adapter, console=self._console()).upgrade()
+
+    def test_uninstall_restores_admin_paths_and_keeps_luks_slots(self):
+        self._apply()
+        self.assertTrue(self.adapter.state_exists())
+        result = Provisioner(self.adapter, console=self._console()).uninstall()
+        self.assertEqual(result["luks_slots_kept"], ["2", "3"])
+        self.assertEqual(self.system.root_status, "P")
+        self.assertEqual(self._mode("/usr/bin/su"), 0o4755)
+        group_text = (self.root / "etc/group").read_text()
+        wheel_line = [l for l in group_text.splitlines() if l.startswith("wheel:")][0]
+        self.assertIn("alice", wheel_line)
+        self.assertFalse(self.system.broker_active)
+        self.assertFalse(self.system.debug_masked)
+        self.assertFalse((self.root / "etc/admind/config.json").exists())
+        self.assertFalse((self.root / "etc/admind/credentials.json").exists())
+        self.assertFalse((self.root / "etc/systemd/system/admind.service").exists())
+        self.assertFalse((self.root / "usr/local/bin/admin").exists())
+        self.assertFalse((self.root / "etc/ssh/sshd_config.d/00-admind.conf").exists())
+        self.assertFalse((self.root / "boot/grub2/user.cfg").exists())
+        self.assertEqual((self.root / "boot/grub2/grub.cfg").read_text(), "original grub config\n")
+        self.assertEqual(sorted(self.system.slots), ["2", "3"])
+        self.assertEqual(self.system.wiped, ["0", "1"])
+        self.assertFalse(self.adapter.state_exists())
+        self.assertFalse(list(self.root.rglob("*.lock")))
+
+    def test_uninstall_requires_state(self):
+        with self.assertRaises(ProvisionError):
+            Provisioner(self.adapter, console=self._console()).uninstall()
 
 
 class AdapterUnitTests(ProvisionTestBase):

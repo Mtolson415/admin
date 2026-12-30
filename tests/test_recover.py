@@ -57,6 +57,19 @@ class RecoveryToolTests(unittest.TestCase):
         self.assertIn("recovery.enroll", events)
         self.assertEqual(sorted(self.system.slots), ["0", "1", "2"])
 
+    def test_enroll_cleans_up_registry_when_luks_enrollment_fails(self):
+        self.system.fail_fido2_enroll = True
+        with self.assertRaises(Exception):
+            self.tool.enroll("new key")
+        active = self.adapter.registry().active()
+        self.assertEqual([e["label"] for e in active], ["existing key"])
+        self.assertEqual(sorted(self.system.slots), ["0", "1"])
+        events = [e["event"] for e in audit.read(str(self.adapter.audit_path()))]
+        self.assertIn("recovery.rollback", events)
+        self.system.fail_fido2_enroll = False
+        result = self.tool.enroll("new key")
+        self.assertEqual(result["luks_slots"], ["2"])
+
     def test_enroll_registry_only(self):
         tool = RecoveryTool(self.adapter, device=None, backend_factory=lambda: self.backend)
         result = tool.enroll("new key")

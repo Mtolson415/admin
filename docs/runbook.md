@@ -23,10 +23,13 @@ USB passthrough, snapshots, and a separate recovery console.
 python3 -I -m admind.provision plan  --user alice --keys 2
 ```
 
-`plan` performs every preflight check without changing files: Fedora, root, LUKS2 root,
-no existing TPM/FIDO2/recovery token, swap/hibernation, Secure Boot, no other admin
-accounts, no `NOPASSWD`, no local polkit admin rule, no root autologin. It prints the
-steps, admin groups, setuid files, and old LUKS keyslots that would be wiped.
+`plan` performs every preflight check without changing files: Fedora, root, required
+tools (including the `python3-fido2` import), LUKS2 root discovered through the
+`lsblk` block stack (Btrfs-on-LUKS or LVM-on-LUKS), every mounted data volume except
+`/boot` and `/boot/efi` encrypted, encrypted swap with no hibernation resume device,
+no existing FIDO2/recovery/TPM token, Secure Boot, no other admin accounts, no
+`NOPASSWD`, no local polkit admin rule, no root autologin. It prints the steps, admin
+groups, setuid files, and old LUKS keyslots that would be wiped.
 
 ```sh
 python3 -I -m admind.provision apply --user alice --keys 2
@@ -73,6 +76,24 @@ python3 -I -m admind.provision restore
 
 A committed transaction is not rolled back by `restore`.
 
+### Upgrade and uninstall
+
+```sh
+/usr/libexec/admind-provision upgrade     # or: python3 -I -m admind.provision upgrade
+/usr/libexec/admind-provision uninstall   # or: python3 -I -m admind.provision uninstall
+```
+
+- `upgrade` reinstalls package files, wrappers, unit, and config from the current
+  package with a transaction over the old files, relabels them, reloads systemd, and
+  restarts the broker. Credentials, audit, LUKS keyslots, and the committed provisioning
+  state are untouched. A failure restores the old files and restarts the old broker.
+- `uninstall` stops and disables the broker, restores root password state, admin-group
+  memberships, setuid bits, the sshd drop-in, debug-shell masking, and GRUB files from
+  the provisioning manifest, removes the installed files/config/registry/audit/state,
+  and **keeps the FIDO2 and recovery LUKS keyslots**. LUKS keyslots wiped during
+  provisioning are not restored, so the disk still needs an enrolled key or the
+  recovery key at boot. Type `UNINSTALL` to confirm.
+
 ## 3. Manual checklist after apply
 
 - Set a firmware administrator password; disable removable/network boot and fix the
@@ -86,7 +107,8 @@ A committed transaction is not rolled back by `restore`.
 - Confirm `su`, `sudo`, `pkexec`, root SSH, root console login, rescue/single-user, and
   `debug-shell` are unavailable.
 - Store each key safely and apart from the machine; store the recovery key offline.
-- Run `admind-doctor` (below).
+- Run `admind-doctor` (below) and `python3 scripts/hardware-smoke.py` (the interactive
+  release-gate helper installed with the checkout).
 
 ## 4. Daily use
 
@@ -228,13 +250,29 @@ Run live as root:
 /usr/libexec/admind-doctor
 ```
 
-From a trusted medium after mounting the installed root, add `--root /mnt/sysroot
---offline` and run the module from that root's `/usr/lib/admind`. The doctor checks
-root lock, admin accounts and groups, setuid bits, NOPASSWD sudoers rules, polkit rules,
-root autologin, sshd drop-in, debug-shell, Secure Boot, swap/hibernation, GRUB password
-file, installed files and modes, registry and audit permissions, active credentials,
-LUKS tokens (FIDO2 and recovery present; no TPM; no keyslot without a token), and in
-live mode the broker service and socket ownership/mode.
+From a trusted medium after unlocking and mounting the installed root with the recovery
+key, pass the mounted root, the LUKS backing device, and (optionally) the Secure Boot
+state to assume. Offline mode does not read the live medium's `/proc` or `/sys` for the
+installed system:
+
+```sh
+PYTHONPATH=/mnt/sysroot/usr/lib/admind python3 -I -m admind.doctor \
+  --root /mnt/sysroot --offline --device /dev/<luks-partition> \
+  --secure-boot enabled        # or disabled / auto (reads the live host's Secure Boot state)
+```
+
+Offline mode requires `--device`; it checks the target's `/etc/fstab` and
+`/etc/crypttab` for unencrypted swap and `/etc/default/grub`, `/etc/kernel/cmdline`, and
+GRUB configs for hibernation `resume=`. The doctor also checks root lock, admin accounts
+and groups, setuid bits, NOPASSWD sudoers rules, polkit rules, root autologin, sshd
+drop-in, debug-shell, GRUB password file, installed files and modes, registry and audit
+permissions, active credentials, LUKS tokens (FIDO2 and recovery present; no TPM; no
+keyslot without a token), SELinux labels when SELinux is enabled (`restorecon -n -v`),
+and in live mode Secure Boot, swap/hibernation, the broker service, and socket
+ownership/mode.
+
+Audit records rotate at 10 MiB with five backups (`audit.jsonl.1` ... `.5`) under
+`/var/log/admind/`; check that rotation leaves the expected history.
 
 Package updates can restore setuid bits on `su`/`sudo`/`pkexec` or add group
 memberships. Re-run `admind-doctor` after updates and fix reported drift through an

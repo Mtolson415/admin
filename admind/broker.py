@@ -63,6 +63,10 @@ class BrokerConfig:
         host_id=None,
         nonce_ttl=DEFAULT_TTL,
         cleanup_grace=0.2,
+        max_connections=16,
+        challenges_per_minute=60,
+        audit_max_bytes=audit.DEFAULT_MAX_BYTES,
+        audit_backups=audit.DEFAULT_BACKUP_COUNT,
     ):
         if not isinstance(request_uid, int) or isinstance(request_uid, bool) or request_uid < 0:
             raise ConfigError("request_uid must be a non-negative integer")
@@ -81,6 +85,17 @@ class BrokerConfig:
             raise ConfigError("nonce_ttl out of range")
         if not isinstance(cleanup_grace, (int, float)) or not 0 <= cleanup_grace <= 30:
             raise ConfigError("cleanup_grace out of range")
+        if not isinstance(max_connections, int) or isinstance(max_connections, bool) or not 1 <= max_connections <= 1024:
+            raise ConfigError("max_connections out of range")
+        if (not isinstance(challenges_per_minute, int) or isinstance(challenges_per_minute, bool)
+                or not 0 <= challenges_per_minute <= 100000):
+            raise ConfigError("challenges_per_minute out of range")
+        if (not isinstance(audit_max_bytes, int) or isinstance(audit_max_bytes, bool)
+                or not 0 <= audit_max_bytes <= 2**31):
+            raise ConfigError("audit_max_bytes out of range")
+        if (not isinstance(audit_backups, int) or isinstance(audit_backups, bool)
+                or not 0 <= audit_backups <= 100):
+            raise ConfigError("audit_backups out of range")
         self.request_uid = request_uid
         self.socket_path = socket_path
         self.registry_path = registry_path
@@ -88,6 +103,10 @@ class BrokerConfig:
         self.host_id = host_id
         self.nonce_ttl = nonce_ttl
         self.cleanup_grace = float(cleanup_grace)
+        self.max_connections = max_connections
+        self.challenges_per_minute = challenges_per_minute
+        self.audit_max_bytes = audit_max_bytes
+        self.audit_backups = audit_backups
 
     @classmethod
     def from_dict(cls, data):
@@ -99,7 +118,8 @@ class BrokerConfig:
             raise ConfigError("request_uid is required")
         allowed = {
             "version", "request_uid", "socket_path", "registry_path", "audit_path",
-            "host_id", "nonce_ttl", "cleanup_grace",
+            "host_id", "nonce_ttl", "cleanup_grace", "max_connections",
+            "challenges_per_minute", "audit_max_bytes", "audit_backups",
         }
         if set(data) - allowed:
             raise ConfigError("config has unexpected fields")
@@ -157,6 +177,8 @@ class Broker:
         self._time = time_fn
         self._consumed = {}
         self._lock = threading.Lock()
+        self._active = 0
+        self._challenges = []
         self._stop = threading.Event()
         self._listener = listen_socket
         self._owns_listener = listen_socket is None
@@ -227,6 +249,21 @@ class Broker:
             thread.start()
 
     def _handle_wrapper(self, client):
+        with self._lock:
+            if self._active >= self.config.max_connections:
+                busy = True
+            else:
+                self._active += 1
+                busy = False
+        if busy:
+            conn = JsonLineConnection(client)
+            self._audit("request.denied", code="busy")
+            try:
+                conn.send({"type": "error", "code": "busy", "message": "too many concurrent requests"})
+            except ConnectionClosed:
+                pass
+            conn.close()
+            return
         try:
             peer = client.getsockopt(socket.SOL_SOCKET, SO_PEERCRED, struct.calcsize(PEERCRED_STRUCT))
             peer_pid, peer_uid, peer_gid = struct.unpack(PEERCRED_STRUCT, peer)
@@ -244,6 +281,8 @@ class Broker:
             except OSError:
                 pass
         finally:
+            with self._lock:
+                self._active = max(0, self._active - 1)
             self._threads.discard(threading.current_thread())
 
     # -- helpers -----------------------------------------------------------
@@ -253,9 +292,27 @@ class Broker:
 
     def _audit(self, event, **fields):
         try:
-            audit.append(self.config.audit_path, event, **fields)
+            audit.append(
+                self.config.audit_path, event,
+                max_bytes=self.config.audit_max_bytes,
+                backup_count=self.config.audit_backups,
+                **fields,
+            )
         except Exception:
             traceback.print_exc()
+
+    def _allow_challenge(self):
+        limit = self.config.challenges_per_minute
+        if not limit:
+            return True
+        now = self._time()
+        with self._lock:
+            cutoff = now - 60
+            self._challenges = [stamp for stamp in self._challenges if stamp > cutoff]
+            if len(self._challenges) >= limit:
+                return False
+            self._challenges.append(now)
+            return True
 
     def _prune_consumed(self, now):
         for nonce in [n for n, expiry in self._consumed.items() if expiry < now]:
@@ -279,6 +336,9 @@ class Broker:
         peer_uid = peer[1]
         if peer_uid != self.config.request_uid:
             self._reject(conn, "wrong_user", "requester is not the configured user", uid=peer_uid)
+            return
+        if not self._allow_challenge():
+            self._reject(conn, "rate_limited", "too many challenge requests; wait a minute", uid=peer_uid)
             return
         try:
             begin_message = conn.recv_blocking(timeout=15)
@@ -648,27 +708,27 @@ class Broker:
         rows = extra.get("rows", 24)
         cols = extra.get("cols", 80)
         master_fd, slave_fd = pty.openpty()
+        read_fd = write_fd = None
         try:
             fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-
-            def preexec():
-                os.setsid()
-                fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-
+            read_fd, write_fd = os.pipe()
+            helper = str(Path(__file__).with_name("spawn.py"))
             try:
                 child = subprocess.Popen(
-                    request["argv"],
-                    cwd=request["cwd"],
+                    [sys.executable, "-I", helper, str(read_fd)],
                     env=env,
                     stdin=slave_fd,
                     stdout=slave_fd,
                     stderr=slave_fd,
+                    pass_fds=(read_fd,),
                     close_fds=True,
-                    preexec_fn=preexec,
                 )
             except OSError as exc:
-                os.close(master_fd)
-                os.close(slave_fd)
+                for fd in (master_fd, slave_fd, read_fd, write_fd):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
                 self._audit("request.denied", code="exec_failed", uid=request["uid"],
                             nonce=request["nonce"], argv=request["argv"],
                             credential_id=entry["id"], message=str(exc))
@@ -678,15 +738,28 @@ class Broker:
                     pass
                 conn.close()
                 return
+            os.close(read_fd)
+            read_fd = None
+            payload = json.dumps({
+                "argv": request["argv"], "env": env, "cwd": request["cwd"],
+            }).encode("utf-8")
+            try:
+                view = memoryview(payload)
+                while view:
+                    written = os.write(write_fd, view)
+                    view = view[written:]
+            except OSError:
+                pass
+            finally:
+                os.close(write_fd)
+                write_fd = None
         except BaseException:
-            try:
-                os.close(master_fd)
-            except OSError:
-                pass
-            try:
-                os.close(slave_fd)
-            except OSError:
-                pass
+            for fd in (master_fd, slave_fd, read_fd, write_fd):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
             raise
         os.close(slave_fd)
 

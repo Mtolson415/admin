@@ -100,11 +100,11 @@ def shield_positional(argv, command):
     return argv
 
 
-def main(argv=None):
+def main(argv=None, *, allow_non_root=False):
     parser = build_parser()
     raw = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(shield_positional(raw, "revoke"))
-    if os.geteuid() != 0 and not os.environ.get("ADMIND_KEYS_ALLOW_NON_ROOT"):
+    if os.geteuid() != 0 and not allow_non_root:
         parser.error("admind-keys must run as root (run it through the broker)")
     try:
         return args.func(args)

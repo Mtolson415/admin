@@ -233,14 +233,7 @@ class ClientFlowTests(unittest.TestCase):
     def test_cli_subprocess_with_fake_key(self):
         key_file = self.h.root / "fake-key.json"
         self.h.key.save(str(key_file))
-        repo_root = str(Path(__file__).resolve().parent.parent)
-        env = dict(os.environ, ADMIND_SOCKET=self.h.socket_path, ADMIND_FAKE_KEY=str(key_file),
-                   PYTHONPATH=repo_root)
-        import subprocess
-        result = subprocess.run(
-            [sys.executable, "-m", "admind.client", "/usr/bin/id", "-u"],
-            capture_output=True, env=env, cwd=str(self.h.root), timeout=30,
-        )
+        result = self._cli(["/usr/bin/id", "-u"], key_file)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.decode(), f"{os.getuid()}\n")
         self.assertIn("command: /usr/bin/id -u", result.stderr.decode())
@@ -249,16 +242,37 @@ class ClientFlowTests(unittest.TestCase):
     def test_cli_propagates_exit_code(self):
         key_file = self.h.root / "fake-key.json"
         self.h.key.save(str(key_file))
-        repo_root = str(Path(__file__).resolve().parent.parent)
-        env = dict(os.environ, ADMIND_SOCKET=self.h.socket_path, ADMIND_FAKE_KEY=str(key_file),
-                   PYTHONPATH=repo_root)
-        import subprocess
-        result = subprocess.run(
-            [sys.executable, "-m", "admind.client", "/bin/sh", "-c", "echo hi; exit 9"],
-            capture_output=True, env=env, cwd=str(self.h.root), timeout=30,
-        )
+        result = self._cli(["/bin/sh", "-c", "echo hi; exit 9"], key_file)
         self.assertEqual(result.returncode, 9)
         self.assertEqual(result.stdout, b"hi\n")
+
+    def _cli(self, args, key_file):
+        import subprocess
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        script = (
+            "import sys\n"
+            "from admind import client\n"
+            "from admind.fake_backend import SoftAuthenticator\n"
+            "authenticator = SoftAuthenticator.from_file(sys.argv[1])\n"
+            "sys.exit(client.main(sys.argv[2:], authenticator=authenticator))\n"
+        )
+        env = dict(os.environ, ADMIND_SOCKET=self.h.socket_path, PYTHONPATH=repo_root)
+        return subprocess.run(
+            [sys.executable, "-c", script, str(key_file), *args],
+            capture_output=True, env=env, cwd=str(self.h.root), timeout=30,
+        )
+
+    def test_fake_key_environment_variable_is_ignored(self):
+        key_file = self.h.root / "fake-key.json"
+        self.h.key.save(str(key_file))
+        from unittest import mock
+        from admind import client
+        with mock.patch.dict(os.environ, {"ADMIND_FAKE_KEY": str(key_file)}):
+            with mock.patch("admind.fido2_backend.Fido2Authenticator",
+                            side_effect=RuntimeError("real backend selected")):
+                with self.assertRaises(client.ClientError) as ctx:
+                    client.load_authenticator()
+        self.assertIn("real backend selected", str(ctx.exception))
 
     def test_cli_usage_and_version(self):
         repo_root = str(Path(__file__).resolve().parent.parent)

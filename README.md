@@ -38,7 +38,10 @@ launcher/`setup.py` preview (both are removed; the old flow is in git history). 
 - **Key lifecycle from an approved command.** Add a spare key, revoke a lost one, or
   wipe a LUKS keyslot through the broker itself. Offline recovery with the LUKS
   recovery key is key management only, never a shell.
-- **Drift verification.** `admind-doctor` checks every lock-down property read-only.
+- **Drift verification.** `admind-doctor` checks every lock-down property read-only,
+  live or from a recovery medium (`--offline --device DEV --secure-boot enabled|disabled`).
+- **Broker guardrails.** Connection cap and challenge rate limit, rotated root-only audit
+  records (10 MiB x 5 backups), and a helper-process PTY launcher with no `preexec_fn`.
 
 The regular user's own login and desktop session are out of scope.
 
@@ -86,11 +89,20 @@ GRUB password, and verifies the result. Any failure before the final irreversibl
 rolls back files, units, group memberships, setuid bits, and the new LUKS keyslots:
 
 ```sh
-python3 -I -m admind.provision restore
+python3 -I -m admind.provision restore      # roll back an incomplete transaction
+python3 -I -m admind.provision upgrade      # reinstall files/units, keep keys and registry
+python3 -I -m admind.provision uninstall    # remove admind, restore original admin paths
 ```
 
+`uninstall` deliberately keeps the FIDO2/recovery LUKS keyslots; old keyslots wiped at
+provisioning time are not restored. An installed wrapper is also written to
+`/usr/libexec/admind-provision`; `packaging/admind.spec` builds an RPM of the code and
+wrappers. See [CHANGELOG.md](CHANGELOG.md).
+
 Continue with the manual hardware checklist and the full [runbook](docs/runbook.md):
-firmware password, locked boot order, recovery-key boot test, and key custody.
+firmware password, locked boot order, recovery-key boot test, and key custody. The
+interactive helper `python3 scripts/hardware-smoke.py` walks the operator through the
+broker, PTY, doctor, and manual release-gate checks.
 
 ## Daily use
 
@@ -130,9 +142,13 @@ python3 -B -m unittest discover -s tests -v
 ```
 
 The suite is dependency-free and runs against a software authenticator, a temporary
-root, and a simulated Fedora command layer; it needs no root and no hardware. GitHub
-Actions runs the same command on every push and pull request. The real FIDO2 backend
-uses `python3-fido2` lazily. Hardware validation is a separate gate.
+root, and a simulated Fedora command layer; it needs no root and no hardware. It covers
+canonical signing, broker denial paths, connection/rate limits, protocol fuzzing,
+concurrency, PTY sessions, provisioning/upgrade/uninstall/rollback, offline doctor,
+SELinux drift, recovery cleanup, and CLI entry points. GitHub Actions runs the same
+command on every push and pull request. The real FIDO2 backend uses `python3-fido2`
+lazily. Hardware validation is a separate gate, assisted by
+`scripts/hardware-smoke.py`.
 
 ---
 

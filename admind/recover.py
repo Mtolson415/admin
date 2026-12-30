@@ -56,16 +56,39 @@ class RecoveryTool:
             audit_path=str(self.audit_path),
         )
         luks_slots = []
+        before = set()
         if with_luks and self.device:
-            before = set(self.adapter.luks_slots(self.device))
-            self.adapter.luks_enroll_fido2(self.device, label=label)
-            after = set(self.adapter.luks_slots(self.device))
-            luks_slots = sorted(after - before)
-            if not luks_slots:
-                raise RecoveryError("LUKS enrollment did not create a new keyslot")
+            try:
+                before = set(self.adapter.luks_slots(self.device))
+                self.adapter.luks_enroll_fido2(self.device, label=label)
+                after = set(self.adapter.luks_slots(self.device))
+                luks_slots = sorted(after - before)
+                if not luks_slots:
+                    raise RecoveryError("LUKS enrollment did not create a new keyslot")
+            except BaseException as exc:
+                self._rollback_enrollment(entry["id"], before, reason=str(exc))
+                raise
         self._audit("recovery.enroll", credential_id=entry["id"], label=label,
                     device=self.device, luks_slots=luks_slots)
         return {"credential": entry, "luks_slots": luks_slots}
+
+    def _rollback_enrollment(self, credential_id, before_slots, *, reason):
+        """Undo a partial enrollment: wipe new LUKS slots and remove the registry entry."""
+        try:
+            if self.device:
+                after = {str(s) for s in self.adapter.luks_slots(self.device)}
+                for slot in sorted(after - {str(s) for s in before_slots}):
+                    self.adapter.luks_wipe_slot(self.device, slot)
+        except Exception:
+            pass
+        try:
+            self.adapter.registry().remove(credential_id)
+        except Exception:
+            pass
+        try:
+            self._audit("recovery.rollback", credential_id=credential_id, reason=reason)
+        except Exception:
+            pass
 
     def revoke(self, credential_id):
         entry = lifecycle.revoke_key(
@@ -120,11 +143,11 @@ def shield_positional(argv, command):
     return argv
 
 
-def main(argv=None):
+def main(argv=None, *, allow_non_root=False):
     parser = build_parser()
     raw = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(shield_positional(raw, "revoke"))
-    if os.geteuid() != 0 and not os.environ.get("ADMIND_RECOVER_ALLOW_NON_ROOT"):
+    if os.geteuid() != 0 and not allow_non_root:
         parser.error("admind-recover must run as root from a trusted medium")
     adapter = FedoraAdapter(root=args.root)
     tool = RecoveryTool(adapter, device=args.device)

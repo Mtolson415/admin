@@ -95,10 +95,10 @@ def build_parser():
     return parser
 
 
-def main(argv=None):
+def main(argv=None, *, allow_non_root=False):
     parser = build_parser()
     args = parser.parse_args(argv)
-    if os.geteuid() != 0 and not os.environ.get("ADMIND_LUKS_ALLOW_NON_ROOT"):
+    if os.geteuid() != 0 and not allow_non_root:
         parser.error("admind-luks must run as root (run it through the broker)")
     adapter = FedoraAdapter()
     tool = LuksTool(adapter, audit_path=args.audit)

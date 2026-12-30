@@ -72,11 +72,7 @@ class KeysCliTests(unittest.TestCase):
         lifecycle.enroll_key(self.registry, credential_id=self.key.credential_id,
                              public_key=self.key.public_key, label="first key",
                              audit_path=self.audit_path)
-        self.env = mock.patch.dict(os.environ, {"ADMIND_KEYS_ALLOW_NON_ROOT": "1"})
-        self.env.start()
-
     def tearDown(self):
-        self.env.stop()
         self.tmp.cleanup()
 
     def _args(self, *extra):
@@ -87,7 +83,7 @@ class KeysCliTests(unittest.TestCase):
         from contextlib import redirect_stdout
         out = io.StringIO()
         with redirect_stdout(out):
-            code = keys.main(self._args("list"))
+            code = keys.main(self._args("list"), allow_non_root=True)
         self.assertEqual(code, 0)
         rows = json.loads(out.getvalue())
         self.assertEqual(rows[0]["id"], self.key.credential_id)
@@ -106,7 +102,7 @@ class KeysCliTests(unittest.TestCase):
         from contextlib import redirect_stdout
         out = io.StringIO()
         with mock.patch("admind.fido2_backend.Fido2Authenticator.enroll", fake_enroll), redirect_stdout(out):
-            code = keys.main(self._args("enroll", "--label", "second key", "--no-prompt"))
+            code = keys.main(self._args("enroll", "--label", "second key", "--no-prompt"), allow_non_root=True)
         self.assertEqual(code, 0)
         self.assertEqual(captured["label"], "second key")
         self.assertEqual(captured["exclude"], [self.key.credential_id])
@@ -126,23 +122,31 @@ class KeysCliTests(unittest.TestCase):
         from contextlib import redirect_stdout
         out = io.StringIO()
         with redirect_stdout(out):
-            code = keys.main(self._args("revoke", dash_id))
+            code = keys.main(self._args("revoke", dash_id), allow_non_root=True)
         self.assertEqual(code, 0)
         self.assertIsNotNone(self.registry.find(dash_id)["revoked_at"])
         self.assertIn("Revoked key", out.getvalue())
+
+    def test_env_root_bypass_is_ignored(self):
+        if os.geteuid() == 0:
+            self.skipTest("running as root")
+        with mock.patch.dict(os.environ, {"ADMIND_KEYS_ALLOW_NON_ROOT": "1"}):
+            with self.assertRaises(SystemExit) as ctx:
+                keys.main(self._args("list"))
+        self.assertEqual(ctx.exception.code, 2)
 
     def test_revoke(self):
         import io
         from contextlib import redirect_stdout
         out = io.StringIO()
         with redirect_stdout(out):
-            code = keys.main(self._args("revoke", self.key.credential_id))
+            code = keys.main(self._args("revoke", self.key.credential_id), allow_non_root=True)
         self.assertEqual(code, 0)
         self.assertEqual(self.registry.active(), [])
         self.assertIn("Revoked key", out.getvalue())
         self.assertIn("LUKS", out.getvalue())
         with redirect_stdout(io.StringIO()):
-            self.assertEqual(keys.main(self._args("revoke", "missing")), 1)
+            self.assertEqual(keys.main(self._args("revoke", "missing"), allow_non_root=True), 1)
 
 
 if __name__ == "__main__":

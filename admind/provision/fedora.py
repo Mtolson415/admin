@@ -1,5 +1,6 @@
 """Fedora implementation of the provisioning adapter."""
 
+import importlib.util
 import json
 import os
 import re
@@ -20,8 +21,118 @@ SETUID_TARGETS = (
     "/usr/bin/su", "/bin/su", "/usr/bin/sudo", "/usr/bin/sudoedit",
     "/usr/bin/pkexec", "/usr/bin/doas",
 )
+REQUIRED_TOOLS = (
+    "systemd-cryptenroll", "cryptsetup", "grub2-setpassword", "grub2-mkconfig",
+    "passwd", "gpasswd", "restorecon", "runuser", "systemctl", "lsblk",
+)
 SSHD_DROPIN = "/etc/ssh/sshd_config.d/00-admind.conf"
 RECOVERY_KEY_RE = re.compile(r"[A-Za-z0-9]{4,}(?:-[A-Za-z0-9]+){3,}")
+BOOT_EXEMPT_MOUNTS = ("/boot", "/boot/efi")
+PSEUDO_FSTYPES = {
+    "", "proc", "sysfs", "tmpfs", "devtmpfs", "devpts", "cgroup", "cgroup2",
+    "squashfs", "iso9660", "overlay", "ramfs", "pstore", "efivarfs", "debugfs",
+    "tracefs", "securityfs", "autofs", "mqueue", "hugetlbfs", "fusectl",
+    "configfs", "bpf", "nsfs", "rpc_pipefs", "selinuxfs", "binfmt_misc",
+}
+RESUME_RE = re.compile(r"\bresume(?:_offset)?=\S+")
+
+
+def _fido2_installed():
+    return importlib.util.find_spec("fido2") is not None
+
+
+def parse_fstab(text):
+    entries = []
+    for line in (text or "").splitlines():
+        stripped = line.split("#", 1)[0].strip()
+        if not stripped:
+            continue
+        fields = stripped.split()
+        if len(fields) < 4:
+            continue
+        entries.append({
+            "device": fields[0], "mountpoint": fields[1], "fstype": fields[2],
+            "options": fields[3].split(","),
+        })
+    return entries
+
+
+def parse_crypttab(text):
+    entries = []
+    for line in (text or "").splitlines():
+        stripped = line.split("#", 1)[0].strip()
+        if not stripped:
+            continue
+        fields = stripped.split()
+        if len(fields) < 2:
+            continue
+        target = fields[0].removeprefix("/dev/mapper/")
+        entries.append({"target": target, "source": fields[1]})
+    return entries
+
+
+def walk_lsblk(nodes, ancestors=()):
+    """Yield (node, ancestor_chain) for an lsblk --json blockdevices list."""
+    for node in nodes or []:
+        if not isinstance(node, dict):
+            continue
+        yield node, tuple(ancestors)
+        children = node.get("children") or []
+        yield from walk_lsblk(children, (*ancestors, node))
+
+
+def node_mountpoints(node):
+    points = node.get("mountpoints")
+    if isinstance(points, list):
+        return [p for p in points if isinstance(p, str) and p]
+    point = node.get("mountpoint")
+    return [point] if isinstance(point, str) and point else []
+
+
+def crypt_chain(node, ancestors):
+    return [n for n in (*ancestors, node) if n.get("type") == "crypt"]
+
+
+def luks_backings_for_mount(tree, mountpoint):
+    """Return [{"mapper", "device"}] for the LUKS layers backing a mountpoint."""
+    result = []
+    for node, ancestors in walk_lsblk(tree):
+        if mountpoint not in node_mountpoints(node):
+            continue
+        chain = list(ancestors) + [node]
+        for index, item in enumerate(chain):
+            if item.get("type") != "crypt":
+                continue
+            parent = chain[index - 1] if index > 0 else None
+            result.append({
+                "mapper": item.get("name"),
+                "device": parent.get("name") if parent else None,
+            })
+        return result
+    return result
+
+
+def device_crypt_layers(tree, device):
+    """Return crypt layers for a device path (or None when not found)."""
+    for node, ancestors in walk_lsblk(tree):
+        names = {node.get("name"), node.get("kname")}
+        if node.get("kname") and str(node.get("kname")).startswith("/dev/"):
+            names.add(node["kname"])
+        if node.get("kname"):
+            names.add("/dev/" + str(node["kname"]).lstrip("/"))
+        if device in names:
+            chain = list(ancestors) + [node]
+            layers = []
+            for index, item in enumerate(chain):
+                if item.get("type") != "crypt":
+                    continue
+                parent = chain[index - 1] if index > 0 else None
+                layers.append({
+                    "mapper": item.get("name"),
+                    "device": parent.get("name") if parent else None,
+                })
+            return layers
+    return None
 
 
 class _Result:
@@ -91,10 +202,12 @@ def parse_groups(text):
 
 
 class FedoraAdapter:
-    def __init__(self, root="/", runner=None, euid=None):
+    def __init__(self, root="/", runner=None, euid=None, which=None, fido2_available=None):
         self.root = Path(root)
         self.runner = runner or real_runner
         self.euid = os.geteuid() if euid is None else euid
+        self._which = which or shutil.which
+        self._fido2_available = fido2_available or _fido2_installed
         self._registry = Registry(self._p("/etc/admind/credentials.json"))
 
     # -- path / primitive helpers -----------------------------------------
@@ -175,6 +288,15 @@ class FedoraAdapter:
         if self.euid != 0:
             raise ProvisionError("provisioning must run as root from a trusted console")
 
+    def check_required_tools(self):
+        if not self._fido2_available():
+            raise ProvisionError(
+                "python3-fido2 is required for FIDO2 enrollment (dnf install python3-fido2)"
+            )
+        missing = [name for name in REQUIRED_TOOLS if self._which(name) is None]
+        if missing:
+            raise ProvisionError("missing required tools: " + ", ".join(missing))
+
     def lookup_user(self, user):
         users = parse_passwd(self._read_text("/etc/passwd") or "")
         groups = parse_groups(self._read_text("/etc/group") or "")
@@ -206,6 +328,23 @@ class FedoraAdapter:
 
     def registry(self):
         return self._registry
+
+    def upgrade_state_dir(self):
+        return self._p("/var/lib/admind/upgrade")
+
+    def init_upgrade_state(self, user):
+        state = self.upgrade_state_dir()
+        if (state / "manifest.json").exists():
+            raise ProvisionError(f"upgrade state already exists at {state}")
+        os.makedirs(state / "backups", mode=0o700, exist_ok=True)
+        os.chmod(self._p("/var/lib/admind"), 0o700)
+        return state
+
+    def restart_broker(self, *, check=True):
+        proc = self.run(["systemctl", "restart", "admind.service"], check=check)
+        if check and not self.service_active():
+            raise ProvisionError("admind.service did not become active after restart")
+        return proc
 
     def audit_path(self):
         return self._p("/var/log/admind/audit.jsonl")
@@ -307,51 +446,151 @@ class FedoraAdapter:
                     found.append(f"{path.name}: {line.strip()}")
         return found
 
-    def root_locked(self):
+    def root_password_status(self):
         proc = self.run(["passwd", "-S", "root"])
         fields = proc.stdout.split()
         if len(fields) < 2:
             raise ProvisionError("could not read root password status")
-        return fields[1] in ("L", "LK")
+        return fields[1]
 
-    def check_secure_boot(self):
-        directory = self._p("/sys/firmware/efi/efivars")
+    def root_locked(self):
+        return self.root_password_status() in ("L", "LK")
+
+    @staticmethod
+    def _secure_boot_from(base):
+        directory = Path(base) / "sys/firmware/efi/efivars"
         if not directory.is_dir():
-            raise ProvisionError("system was not booted in UEFI mode; Secure Boot cannot be verified")
+            return None
         matches = sorted(directory.glob("SecureBoot-*"))
         if not matches:
-            raise ProvisionError("Secure Boot state variable is missing")
+            return None
         data = matches[0].read_bytes()
-        if len(data) < 5 or data[-1] != 1:
+        if len(data) < 5:
+            return None
+        return data[-1] == 1
+
+    def secure_boot_state(self):
+        return self._secure_boot_from(self.root)
+
+    def host_secure_boot_state(self):
+        return self._secure_boot_from("/")
+
+    def check_secure_boot(self):
+        state = self.secure_boot_state()
+        if state is None:
+            raise ProvisionError("system was not booted in UEFI mode; Secure Boot cannot be verified")
+        if not state:
             raise ProvisionError("Secure Boot is not enabled")
 
-    def check_swap_hibernation(self):
-        swaps = self._read_text("/proc/swaps")
-        if swaps:
-            for line in swaps.splitlines()[1:]:
-                parts = line.split()
-                if not parts:
+    def _lsblk_tree(self):
+        proc = self.run([
+            "lsblk", "-J", "-b", "--paths",
+            "-o", "NAME,KNAME,TYPE,FSTYPE,MOUNTPOINTS",
+        ])
+        try:
+            data = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            raise ProvisionError("could not parse lsblk output") from exc
+        devices = data.get("blockdevices") if isinstance(data, dict) else None
+        if not isinstance(devices, list):
+            raise ProvisionError("unexpected lsblk output")
+        return devices
+
+    def active_swap_sources(self):
+        swaps = self._read_text("/proc/swaps") or ""
+        sources = []
+        for line in swaps.splitlines()[1:]:
+            parts = line.split()
+            if parts:
+                sources.append(parts[0])
+        return sources
+
+    def check_storage_encryption(self):
+        tree = self._lsblk_tree()
+        for node, ancestors in walk_lsblk(tree):
+            mountpoints = node_mountpoints(node)
+            if not mountpoints:
+                continue
+            fstype = (node.get("fstype") or "").lower()
+            if fstype in PSEUDO_FSTYPES or fstype.startswith("fuse"):
+                continue
+            for mountpoint in mountpoints:
+                if mountpoint in BOOT_EXEMPT_MOUNTS:
                     continue
-                source = parts[0]
-                if not (source.startswith("/dev/mapper/") or source.startswith("/dev/zram")):
-                    raise ProvisionError(f"unencrypted swap is active: {source}")
+                if mountpoint.startswith(("/run", "/proc", "/sys", "/dev")):
+                    continue
+                if not crypt_chain(node, ancestors):
+                    raise ProvisionError(
+                        f"mounted volume {mountpoint} ({node.get('name')}) is not encrypted"
+                    )
+        for source in self.active_swap_sources():
+            if source.startswith("/dev/zram") or source.startswith("zram"):
+                continue
+            layers = device_crypt_layers(tree, source)
+            if not layers:
+                raise ProvisionError(f"unencrypted swap device: {source}")
+
+    def check_swap_hibernation(self):
+        tree = self._lsblk_tree()
+        for source in self.active_swap_sources():
+            if source.startswith("/dev/zram") or source.startswith("zram"):
+                continue
+            layers = device_crypt_layers(tree, source)
+            if not layers:
+                raise ProvisionError(f"unencrypted swap is active: {source}")
         resume = self._read_text("/sys/power/resume")
         if resume is not None and resume.strip() not in ("", "0:0"):
             raise ProvisionError("hibernation resume device is configured")
 
+    def check_offline_swap_hibernation(self):
+        """Check fstab/crypttab/GRUB for unencrypted swap or hibernation offline."""
+        crypttab = parse_crypttab(self._read_text("/etc/crypttab") or "")
+        crypt_targets = {entry["target"] for entry in crypttab}
+        fstab = parse_fstab(self._read_text("/etc/fstab") or "")
+        for entry in fstab:
+            options = set(entry["options"])
+            is_swap = entry["fstype"] == "swap" or "swap" in options
+            if is_swap:
+                device = entry["device"]
+                if device.startswith(("/dev/zram", "zram")):
+                    continue
+                if device in ("none", "swap", "tmpfs"):
+                    continue
+                name = None
+                if device.startswith("/dev/mapper/"):
+                    name = device.removeprefix("/dev/mapper/")
+                elif device.startswith("/dev/"):
+                    name = device.removeprefix("/dev/")
+                if name is None or name not in crypt_targets:
+                    raise ProvisionError(
+                        f"unencrypted swap: fstab entry {device} is not an encrypted mapper defined in crypttab"
+                    )
+        for system_path in (
+            "/etc/default/grub", "/etc/kernel/cmdline", "/boot/grub2/grub.cfg",
+            "/boot/grub/grub.cfg",
+        ):
+            text = self._read_text(system_path)
+            if not text:
+                continue
+            for line in text.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if RESUME_RE.search(stripped):
+                    raise ProvisionError(
+                        f"hibernation resume= is configured in {system_path}"
+                    )
+
     # -- LUKS --------------------------------------------------------------
 
     def luks_device(self):
-        proc = self.run(["findmnt", "-n", "-o", "SOURCE", "/"])
-        source = proc.stdout.strip()
-        if not source.startswith("/dev/mapper/"):
-            raise ProvisionError("root filesystem is not on a LUKS mapper device (full-disk encryption required)")
-        status = self.run(["cryptsetup", "status", source]).stdout
-        device = None
-        for line in status.splitlines():
-            if line.strip().startswith("device:"):
-                device = line.split(":", 1)[1].strip()
-                break
+        tree = self._lsblk_tree()
+        backings = luks_backings_for_mount(tree, "/")
+        if not backings:
+            raise ProvisionError(
+                "root filesystem is not backed by a LUKS device (full-disk encryption required)"
+            )
+        device = backings[-1].get("device")
         if not device:
             raise ProvisionError("could not find the backing device for the root LUKS mapping")
         self.run(["cryptsetup", "isLuks", "--type", "luks2", device])
@@ -398,6 +637,29 @@ class FedoraAdapter:
             input_text=key if key.endswith("\n") else key + "\n",
         )
 
+    # -- SELinux -----------------------------------------------------------
+
+    def selinux_enabled(self):
+        return self._p("/sys/fs/selinux/enforce").exists()
+
+    def relabel_paths(self, paths):
+        existing = [str(path) for path in paths if Path(path).exists()]
+        if not existing:
+            return
+        self.run(["restorecon", "-RF", *existing], timeout=120)
+
+    def selinux_mislabeled(self, paths):
+        if not self.selinux_enabled():
+            return []
+        existing = [str(path) for path in paths if Path(path).exists()]
+        if not existing:
+            return []
+        proc = self.run(["restorecon", "-n", "-v", *existing], check=False)
+        if proc.returncode != 0:
+            detail = (proc.stderr or "").strip() or f"exit {proc.returncode}"
+            return [f"restorecon check failed: {detail}"]
+        return [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+
     # -- broker installation ----------------------------------------------
 
     def _wrapper(self, module, function="main"):
@@ -431,6 +693,10 @@ class FedoraAdapter:
         txn.write_file(self._p("/usr/libexec/admind-luks"), self._wrapper("luks"), 0o755)
         txn.write_file(self._p("/usr/libexec/admind-recover"), self._wrapper("recover"), 0o755)
         txn.write_file(self._p("/usr/libexec/admind-doctor"), self._wrapper("doctor"), 0o755)
+        txn.write_file(
+            self._p("/usr/libexec/admind-provision"),
+            self._wrapper("provision.__main__"), 0o755,
+        )
         txn.write_file(self._p("/usr/local/bin/admin"), self._wrapper("client"), 0o755)
         txn.ensure_dir(self._p("/etc/admind"), 0o755)
         txn.ensure_dir(self._p("/var/log/admind"), 0o700)
@@ -445,6 +711,10 @@ class FedoraAdapter:
             "host_id": host_id,
             "nonce_ttl": 60,
             "cleanup_grace": 0.2,
+            "max_connections": 16,
+            "challenges_per_minute": 60,
+            "audit_max_bytes": 10 * 1024 * 1024,
+            "audit_backups": 5,
         }
         txn.write_file(
             self._p("/etc/admind/config.json"),
@@ -468,6 +738,18 @@ class FedoraAdapter:
             "WantedBy=multi-user.target\n"
         )
         txn.write_file(self._p("/etc/systemd/system/admind.service"), unit, 0o644)
+        self.relabel_paths([
+            self._p("/usr/lib/admind"),
+            self._p("/usr/libexec/admind-broker"),
+            self._p("/usr/libexec/admind-keys"),
+            self._p("/usr/libexec/admind-luks"),
+            self._p("/usr/libexec/admind-recover"),
+            self._p("/usr/libexec/admind-doctor"),
+            self._p("/usr/libexec/admind-provision"),
+            self._p("/usr/local/bin/admin"),
+            self._p("/etc/admind"),
+            self._p("/etc/systemd/system/admind.service"),
+        ])
         return {"config": str(self._p("/etc/admind/config.json"))}
 
     def enroll_broker_key(self, label, exclude_ids):
@@ -501,9 +783,10 @@ class FedoraAdapter:
     # -- lock-down ---------------------------------------------------------
 
     def lock_root(self, txn):
-        if self.root_locked():
+        original = self.root_password_status()
+        if original in ("L", "LK"):
             return
-        txn.add_op({"kind": "unlock_root"})
+        txn.add_op({"kind": "unlock_root", "original": original})
         self.run(["passwd", "-l", "root"])
         if not self.root_locked():
             raise ProvisionError("root account is still not locked after passwd -l")
@@ -597,10 +880,18 @@ class FedoraAdapter:
     def undo(self, op):
         kind = op.get("kind")
         if kind == "unlock_root":
-            if self.root_locked():
-                self.run(["passwd", "-u", "root"], check=False)
-            if self.root_locked():
-                raise ProvisionError("could not unlock root during rollback")
+            original = op.get("original")
+            if original == "NP":
+                if self.root_password_status() != "NP":
+                    self.run(["passwd", "-d", "root"], check=False)
+                if self.root_password_status() != "NP":
+                    raise ProvisionError("could not restore the passwordless root state during rollback")
+            elif original == "P" or original is None:
+                if self.root_locked():
+                    self.run(["passwd", "-u", "root"], check=False)
+                if self.root_locked():
+                    raise ProvisionError("could not unlock root during rollback")
+            # Original L/LK needs no action; lock_root would not have recorded this op.
         elif kind == "chmod":
             os.chmod(op["path"], op["mode"])
         elif kind == "group_add":

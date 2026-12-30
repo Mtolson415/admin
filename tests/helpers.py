@@ -15,7 +15,7 @@ from admind.transport import ConnectionClosed
 class Harness:
     """A broker on a temporary socket with one enrolled software key."""
 
-    def __init__(self, *, ttl=60, request_uid=None, add_key=True, enroll_labels=("test key",)):
+    def __init__(self, *, ttl=60, request_uid=None, add_key=True, enroll_labels=("test key",), **config_overrides):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.socket_path = str(self.root / "admind.sock")
@@ -30,6 +30,7 @@ class Harness:
             host_id="test-host",
             nonce_ttl=ttl,
             cleanup_grace=0.05,
+            **config_overrides,
         )
         self.broker = Broker(self.config, time_fn=lambda: self.clock[0])
         self.broker.bind()

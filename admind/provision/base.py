@@ -153,20 +153,18 @@ class Transaction:
         self.save()
 
 
-def rollback(adapter, state_dir):
-    """Undo a provisioning transaction from its on-disk manifest."""
-    state_dir = Path(state_dir)
-    raw = adapter.read_raw(state_dir / "manifest.json")
+def _load_manifest(adapter, state_dir):
+    raw = adapter.read_raw(Path(state_dir) / "manifest.json")
     if raw is None:
         raise ProvisionError(f"no provisioning manifest in {state_dir}")
     try:
-        manifest = json.loads(raw.decode("utf-8"))
+        return json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ProvisionError(f"cannot read provisioning manifest: {exc}") from exc
-    if manifest.get("phase") == "committed":
-        raise ProvisionError(
-            "refusing to roll back a committed provisioning; the new keyslots are the only way to unlock the disk"
-        )
+
+
+def _undo_manifest(adapter, state_dir, manifest, *, wipe_luks):
+    state_dir = Path(state_dir)
     errors = []
     for op in reversed(manifest.get("ops", [])):
         kind = op.get("kind")
@@ -185,25 +183,61 @@ def rollback(adapter, state_dir):
                 adapter.undo(op)
         except Exception as exc:  # collect and continue; state is kept on error
             errors.append(f"{kind} {op.get('path', '')}: {exc}")
-    device = manifest.get("luks_device")
-    slots = manifest.get("luks_slots") or []
-    if device and slots:
-        try:
-            current = {str(s) for s in adapter.luks_slots(device)}
-        except Exception:
-            current = {str(s) for s in slots}
-        for slot in reversed(slots):
-            if str(slot) in current:
-                try:
-                    adapter.luks_wipe_slot(device, slot)
-                except Exception as exc:
-                    errors.append(f"luks slot {slot}: {exc}")
+    if wipe_luks:
+        device = manifest.get("luks_device")
+        slots = manifest.get("luks_slots") or []
+        if device and slots:
+            try:
+                current = {str(s) for s in adapter.luks_slots(device)}
+            except Exception:
+                current = {str(s) for s in slots}
+            for slot in reversed(slots):
+                if str(slot) in current:
+                    try:
+                        adapter.luks_wipe_slot(device, slot)
+                    except Exception as exc:
+                        errors.append(f"luks slot {slot}: {exc}")
+    return errors
+
+
+def rollback(adapter, state_dir):
+    """Undo a provisioning transaction from its on-disk manifest."""
+    state_dir = Path(state_dir)
+    manifest = _load_manifest(adapter, state_dir)
+    if manifest.get("phase") == "committed":
+        raise ProvisionError(
+            "refusing to roll back a committed provisioning; the new keyslots are the only way to unlock the disk"
+        )
+    errors = _undo_manifest(adapter, state_dir, manifest, wipe_luks=True)
     if errors:
         raise ProvisionError(
             "rollback incomplete; state kept in "
             + str(state_dir) + ": " + "; ".join(errors)
         )
     adapter.remove_tree(state_dir)
+
+
+def uninstall(adapter):
+    """Remove admind and restore the pre-provisioning admin configuration.
+
+    LUKS FIDO2 and recovery keyslots are deliberately kept: the old keyslots were
+    irreversibly wiped during provisioning, so removing the new slots would make the
+    disk unrecoverable.
+    """
+    state_dir = adapter.state_dir()
+    manifest = _load_manifest(adapter, state_dir)
+    if manifest.get("phase") != "committed":
+        raise ProvisionError(
+            "uninstall requires a committed provisioning state; use restore for an incomplete transaction"
+        )
+    errors = _undo_manifest(adapter, state_dir, manifest, wipe_luks=False)
+    if errors:
+        raise ProvisionError(
+            "uninstall incomplete; state kept in "
+            + str(state_dir) + ": " + "; ".join(errors)
+        )
+    adapter.remove_tree(state_dir)
+    return manifest
 
 
 class Provisioner:
@@ -217,6 +251,7 @@ class Provisioner:
         a = self.adapter
         a.check_platform()
         a.require_root()
+        a.check_required_tools()
         user_info = a.lookup_user(user)
         if not allow_existing_state and a.state_exists():
             raise ProvisionError(
@@ -232,6 +267,7 @@ class Provisioner:
                 raise ProvisionError(
                     f"LUKS already has a {kind} token; remove or review it before provisioning"
                 )
+        a.check_storage_encryption()
         a.check_swap_hibernation()
         a.check_secure_boot()
         issues = []
@@ -249,12 +285,17 @@ class Provisioner:
         }
 
     def plan(self, user, *, key_count=1, prefix=""):
-        ctx = self.preflight(user, allow_existing_state=True)
         a = self.adapter
+        a.check_platform()
+        a.require_root()
+        if a.state_exists():
+            return [
+                f"Provisioning state already exists at {a.state_dir()}; this machine is "
+                "already provisioned or an earlier transaction needs restore/uninstall."
+            ]
+        ctx = self.preflight(user, allow_existing_state=True)
         user_info = ctx["user"]
         lines = []
-        if a.state_exists():
-            lines.append(f"NOTE: provisioning state already exists at {a.state_dir()}; apply would refuse until restore.")
         lines.extend([
             f"1. Install admind broker, client, units and config under {prefix} (request uid {user_info['uid']}).",
             f"2. Enroll {key_count} FIDO2 key(s): broker credentials plus LUKS2 touch-only keyslots on {ctx['device']}.",
@@ -291,7 +332,9 @@ class Provisioner:
             registry = a.registry()
             audit_path = a.audit_path()
             txn.expect_created(registry.path)
+            txn.expect_created(Path(str(registry.path) + ".lock"))
             txn.expect_created(audit_path)
+            txn.expect_created(Path(str(audit_path) + ".lock"))
             enrolled_entries = []
             enrollments = []
             for index in range(1, key_count + 1):
@@ -453,3 +496,56 @@ class Provisioner:
         if not a.state_exists():
             raise ProvisionError("no provisioning state to restore")
         rollback(a, a.state_dir())
+
+    def upgrade(self):
+        """Reinstall broker files/units/config in place, keeping registry and keyslots."""
+        a = self.adapter
+        a.check_platform()
+        a.require_root()
+        a.check_required_tools()
+        if not a.state_exists():
+            raise ProvisionError("no committed provisioning state; run apply first")
+        manifest = _load_manifest(a, a.state_dir())
+        if manifest.get("phase") != "committed":
+            raise ProvisionError("provisioning state is incomplete; run restore first")
+        raw_config = a.read_raw(a.system_path("/etc/admind/config.json"))
+        if raw_config is None:
+            raise ProvisionError("missing /etc/admind/config.json; cannot upgrade")
+        try:
+            config = json.loads(raw_config.decode("utf-8"))
+            request_uid = config["request_uid"]
+        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+            raise ProvisionError(f"cannot read /etc/admind/config.json: {exc}") from exc
+        user_info = a.lookup_user(request_uid)
+        state_dir = a.init_upgrade_state(user_info["name"])
+        txn = Transaction(a, state_dir, user_info["name"])
+        txn.save()
+        try:
+            a.install_broker(txn, user_info)
+            a.run(["systemctl", "daemon-reload"])
+            a.restart_broker()
+        except BaseException as exc:
+            try:
+                rollback(a, state_dir)
+            except Exception as rollback_exc:
+                raise ProvisionError(
+                    f"upgrade failed ({exc}) and rollback failed ({rollback_exc}); inspect {state_dir}"
+                ) from exc
+            try:
+                a.run(["systemctl", "daemon-reload"], check=False)
+                a.restart_broker(check=False)
+            except Exception:
+                pass
+            raise ProvisionError(f"upgrade failed and was rolled back: {exc}") from exc
+        a.remove_tree(state_dir)
+        return {"user": user_info, "restarted": True, "config": config}
+
+    def uninstall(self):
+        a = self.adapter
+        a.check_platform()
+        a.require_root()
+        if not a.state_exists():
+            raise ProvisionError("no provisioning state to uninstall")
+        a.run(["systemctl", "daemon-reload"], check=False)
+        manifest = uninstall(a)
+        return {"user": manifest.get("user"), "luks_slots_kept": manifest.get("luks_slots", [])}

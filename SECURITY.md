@@ -47,7 +47,12 @@ the service. This file states what that does and does not protect against.
   processes in that kernel session are terminated. A client disconnect terminates the
   session.
 - Every allowed command, exit, denial, key change, and recovery action is appended as
-  JSON lines under `/var/log/admind/audit.jsonl` (root-owned, `0600`).
+  JSON lines under `/var/log/admind/audit.jsonl` (root-owned, `0600`), rotated at
+  10 MiB with five retained backups and serialized by a lock file.
+- The broker limits concurrent connections (16) and challenge requests (60 per minute
+  by default) and rejects excess requests with `busy` or `rate_limited`.
+- PTY commands are started through a tiny helper process that acquires the controlling
+  terminal and execs the target, so the threaded broker runs no `preexec_fn` code.
 
 ## Lock-down and provisioning
 
@@ -59,12 +64,22 @@ the service. This file states what that does and does not protect against.
   setuid bit from `su`, `sudo`, `sudoedit`, `pkexec`, and `doas`, masks
   `debug-shell.service`, sets a GRUB password and rebuilds the GRUB config, and installs
   `PermitRootLogin no` for sshd when present.
+- LUKS discovery walks the `lsblk` block stack, so root on Btrfs-over-LUKS or
+  LVM-on-LUKS is found, and every mounted data volume (except `/boot` and `/boot/efi`)
+  and active swap device must have a LUKS device in its stack. Offline doctor checks
+  fstab/crypttab for unencrypted swap and GRUB cmdline files for hibernation `resume=`.
+- Installed files, units, and config are relabeled with `restorecon -RF`; the doctor
+  reports SELinux context drift with `restorecon -n -v` when SELinux is enabled.
 - The transaction manifest and backups live in root-only `/var/lib/admind/provision`.
   Failures before old LUKS keyslots are wiped roll back files, units, groups, setuid
-  bits, root lock, and added LUKS keyslots. Removing pre-existing LUKS keyslots is
+  bits, root lock (restoring whether root was usable, passwordless, or already
+  locked), lock files, and added LUKS keyslots. Removing pre-existing LUKS keyslots is
   irreversible and happens only after final verification and an explicit `WIPE`.
 - A committed transaction is never rolled back automatically: its new keyslots are the
-  only way to unlock the disk.
+  only way to unlock the disk. `admind-provision upgrade` replaces code/units/config
+  transactionally while keeping registry and keys. `admind-provision uninstall` removes
+  admind and restores the original admin configuration but keeps FIDO2/recovery
+  keyslots (old wiped slots cannot be restored).
 
 ## Known limitations
 
@@ -96,8 +111,15 @@ the service. This file states what that does and does not protect against.
   manually enrolled replacement key must be tracked by the operator until its slot is
   verified and old slots are wiped.
 - **Hardware validation is pending.** `python3-fido2` is an external Fedora package and
-  the real CTAP2 backend, boot unlock, and recovery flows have only been exercised
-  through injected test doubles in CI.
+  the real CTAP2 backend, boot unlock, SELinux-enforcing labels, and recovery flows
+  have only been exercised through injected test doubles in CI. Provisioning preflight
+  now checks required tools and the `python3-fido2` import before changing anything.
+- **Boot integrity beyond vendor Secure Boot + GRUB password** is not built: own Secure
+  Boot keys/signed UKI, dm-verity/IMA, and off-host audit shipping remain future
+  hardening, not current blockers.
+- **Per-invocation cgroup scopes** are not used; process-tree cleanup scans `/proc` by
+  kernel session id (detached `setsid` processes leave the session and are managed by
+  their service manager).
 
 ## Release gates
 
@@ -119,8 +141,11 @@ Fedora UEFI Secure Boot with physical keys in a disposable VM:
    wipe its LUKS slot, and boot with the remaining key.
 8. Lose every key, recover from a trusted medium with the recovery key, enroll a new
    key, and rotate old credentials and slots.
-9. `admind-doctor` (live and `--offline`) is clean; package updates that restore setuid
-   bits or add admin groups are detected.
+9. `admind-doctor` (live and `--offline --device DEV --secure-boot …`) is clean;
+   package updates that restore setuid bits or add admin groups are detected.
+10. `admind-provision upgrade` keeps keys/registry; `uninstall` restores admin paths and
+    leaves LUKS slots intact. `scripts/hardware-smoke.py` completes with PASS and its
+    output, Fedora build, key models, and date are recorded.
 
 ## Reporting
 

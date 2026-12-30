@@ -20,9 +20,11 @@ def token_keyslots(token):
 
 
 class Doctor:
-    def __init__(self, adapter, *, offline=False):
+    def __init__(self, adapter, *, offline=False, device=None, secure_boot=None):
         self.adapter = adapter
         self.offline = offline
+        self.device = device
+        self.secure_boot = secure_boot
 
     def _file_ok(self, path, expected_mode=None):
         if not self.adapter.path_exists(path):
@@ -91,18 +93,45 @@ class Doctor:
             warnings.append("debug-shell.service is not masked")
         if a.sshd_installed() and not a.sshd_dropin_ok():
             issues.append("sshd PermitRootLogin no drop-in is missing")
-        try:
-            a.check_secure_boot()
-        except ProvisionError as exc:
-            issues.append(str(exc))
-        try:
-            a.check_swap_hibernation()
-        except ProvisionError as exc:
-            issues.append(str(exc))
+        if self.offline:
+            state = self.secure_boot
+            if state is None:
+                host_state = getattr(a, "host_secure_boot_state", lambda: None)()
+                if host_state is None:
+                    warnings.append(
+                        "Secure Boot state could not be determined offline; "
+                        "pass --secure-boot enabled or --secure-boot disabled"
+                    )
+                else:
+                    state = host_state
+            if state is False:
+                issues.append("Secure Boot is not enabled")
+            try:
+                a.check_offline_swap_hibernation()
+            except ProvisionError as exc:
+                issues.append(str(exc))
+        else:
+            try:
+                a.check_secure_boot()
+            except ProvisionError as exc:
+                issues.append(str(exc))
+            try:
+                a.check_swap_hibernation()
+            except ProvisionError as exc:
+                issues.append(str(exc))
         if not a.path_exists(a.system_path("/boot/grub2/user.cfg")):
             issues.append("GRUB password file /boot/grub2/user.cfg is missing")
 
         # Broker installation and registry.
+        managed_paths = (
+            "/usr/local/bin/admin",
+            "/usr/libexec/admind-broker",
+            "/usr/libexec/admind-keys",
+            "/usr/libexec/admind-luks",
+            "/usr/libexec/admind-recover",
+            "/usr/libexec/admind-doctor",
+            "/usr/libexec/admind-provision",
+        )
         for path, mode in (
             ("/usr/local/bin/admin", 0o755),
             ("/usr/libexec/admind-broker", 0o755),
@@ -110,11 +139,20 @@ class Doctor:
             ("/usr/libexec/admind-luks", 0o755),
             ("/usr/libexec/admind-recover", 0o755),
             ("/usr/libexec/admind-doctor", 0o755),
+            ("/usr/libexec/admind-provision", 0o755),
             ("/etc/systemd/system/admind.service", 0o644),
         ):
             problem = self._file_ok(a.system_path(path), mode)
             if problem:
                 issues.append(problem)
+        try:
+            mismatches = a.selinux_mislabeled(
+                [a.system_path(path) for path in (*managed_paths, "/usr/lib/admind", "/etc/admind")]
+            )
+            for line in mismatches:
+                issues.append(f"SELinux label drift: {line}")
+        except Exception as exc:
+            issues.append(f"SELinux check failed: {exc}")
         registry = a.registry()
         problem = self._file_ok(registry.path, 0o600)
         if problem:
@@ -139,7 +177,16 @@ class Doctor:
 
         # LUKS: FIDO2 + recovery only, no TPM or passphrase bypass.
         try:
-            device = a.luks_device()
+            if self.offline:
+                if not self.device:
+                    issues.append("offline doctor requires --device to verify LUKS")
+                    device = None
+                else:
+                    device = self.device
+            else:
+                device = a.luks_device()
+            if device is None:
+                raise ProvisionError("no LUKS device to inspect")
             slots = {str(s) for s in a.luks_slots(device)}
             tokens = a.luks_tokens(device)
             token_types = [t.get("type") for t in tokens]
@@ -157,7 +204,8 @@ class Doctor:
             if not slots:
                 issues.append("LUKS has no keyslots")
         except ProvisionError as exc:
-            issues.append(str(exc))
+            if str(exc) != "no LUKS device to inspect":
+                issues.append(str(exc))
 
         # Live service checks.
         if not self.offline:
@@ -182,17 +230,26 @@ def build_parser():
     parser.add_argument("--root", default="/", help="mounted installed root (default /)")
     parser.add_argument("--offline", action="store_true",
                         help="skip live service/socket checks (use from a recovery medium)")
+    parser.add_argument("--device", default=None,
+                        help="LUKS backing device of the installed root (required with --offline)")
+    parser.add_argument("--secure-boot", choices=("auto", "enabled", "disabled"), default="auto",
+                        help="Secure Boot state to assume offline (default: read the live host)")
     parser.add_argument("--json", action="store_true")
     return parser
 
 
-def main(argv=None):
+def main(argv=None, *, allow_non_root=False):
     parser = build_parser()
     args = parser.parse_args(argv)
-    if os.geteuid() != 0 and not os.environ.get("ADMIND_DOCTOR_ALLOW_NON_ROOT"):
+    if os.geteuid() != 0 and not allow_non_root:
         parser.error("admind-doctor must run as root")
+    if args.offline and not args.device:
+        parser.error("--offline requires --device")
     adapter = FedoraAdapter(root=args.root)
-    result = Doctor(adapter, offline=args.offline).check()
+    secure_boot = {"auto": None, "enabled": True, "disabled": False}[args.secure_boot]
+    result = Doctor(
+        adapter, offline=args.offline, device=args.device, secure_boot=secure_boot,
+    ).check()
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:

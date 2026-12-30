@@ -10,7 +10,7 @@ class DoctorTests(ProvisionTestBase):
     def setUp(self):
         super().setUp()
         self._apply()
-        self.doctor = Doctor(self.adapter, offline=True)
+        self.doctor = Doctor(self.adapter, offline=True, device="/dev/nvme0n1p3", secure_boot=True)
 
     def test_clean_after_provisioning(self):
         result = self.doctor.check()
@@ -79,12 +79,25 @@ class DoctorTests(ProvisionTestBase):
         result = self.doctor.check()
         self.assertTrue(result["ok"])
         self.assertTrue(any("debug-shell" in warning for warning in result["warnings"]))
-        self._write_bytes("/sys/firmware/efi/efivars/SecureBoot-abc", b"\x06\x00\x00\x00\x00")
-        self._write("/proc/swaps", "Filename Type Size Used Priority\n/dev/sda2 partition 1 0 -2\n")
+        self._write("/etc/fstab", "/dev/sda2 none swap defaults 0 0\n")
         result = self.doctor.check()
-        joined = "\n".join(result["issues"])
-        self.assertIn("Secure Boot", joined)
-        self.assertIn("unencrypted swap", joined)
+        self.assertIn("unencrypted swap", "\n".join(result["issues"]))
+        self._write("/etc/fstab", "/dev/mapper/swap none swap defaults 0 0\n")
+        self._write("/etc/crypttab", "swap /dev/sda2 - discard\n")
+        result = self.doctor.check()
+        self.assertEqual(result["issues"], [])
+        disabled = Doctor(self.adapter, offline=True, device="/dev/nvme0n1p3", secure_boot=False)
+        self.assertIn("Secure Boot", "\n".join(disabled.check()["issues"]))
+        from unittest import mock
+        with mock.patch.object(self.adapter, "host_secure_boot_state", return_value=None):
+            enabled_live = Doctor(self.adapter, offline=True, device="/dev/nvme0n1p3")
+            result = enabled_live.check()
+        self.assertTrue(any("could not be determined offline" in w for w in result["warnings"]), result)
+        with mock.patch.object(self.adapter, "host_secure_boot_state", return_value=False):
+            result = Doctor(self.adapter, offline=True, device="/dev/nvme0n1p3").check()
+        self.assertIn("Secure Boot is not enabled", "\n".join(result["issues"]))
+        self._write("/etc/default/grub", 'GRUB_CMDLINE_LINUX="resume=/dev/mapper/swap"\n')
+        self.assertIn("hibernation", "\n".join(self.doctor.check()["issues"]))
 
     def test_detects_grub_and_missing_files(self):
         (self.root / "boot/grub2/user.cfg").unlink()

@@ -177,6 +177,17 @@ class Registry:
             self.save(data)
         return entry
 
+    def remove(self, credential_id):
+        """Delete an entry entirely (used to clean up a failed enrollment)."""
+        with self.locked():
+            data = self.load()
+            for index, entry in enumerate(data["credentials"]):
+                if entry["id"] == credential_id:
+                    removed = data["credentials"].pop(index)
+                    self.save(data)
+                    return removed
+        raise RegistryError("unknown credential")
+
     def revoke(self, credential_id, *, when=None):
         with self.locked():
             data = self.load()

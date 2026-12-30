@@ -15,7 +15,6 @@ import time
 import tty
 
 from . import __version__, protocol
-from .fake_backend import SoftAuthenticator
 from .transport import ConnectionClosed, JsonLineConnection, LineError
 
 DEFAULT_SOCKET = "/run/admind/sock"
@@ -76,12 +75,6 @@ def build_begin(argv, *, cwd, env=None, tty_mode=False, rows=24, cols=80, path=S
 
 
 def load_authenticator():
-    fake_path = os.environ.get("ADMIND_FAKE_KEY")
-    if fake_path:
-        try:
-            return SoftAuthenticator.from_file(fake_path)
-        except (OSError, ValueError, KeyError) as exc:
-            raise ClientError(f"cannot use ADMIND_FAKE_KEY: {exc}") from exc
     try:
         from .fido2_backend import Fido2Authenticator
         return Fido2Authenticator()

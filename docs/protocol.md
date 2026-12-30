@@ -104,7 +104,12 @@ is an ES256 (ECDSA P-256, SHA-256, ASN.1 DER) signature over
 
 Error codes: `bad_request`, `too_large`, `wrong_user`, `unknown_action`,
 `no_credentials`, `expired`, `replayed`, `unknown_credential`, `revoked`,
-`bad_signature`, `bad_assertion`, `exec_failed`, `internal_error`.
+`bad_signature`, `bad_assertion`, `exec_failed`, `busy`, `rate_limited`,
+`internal_error`.
+
+The broker caps concurrent connections (`max_connections`, default 16) and challenge
+requests per rolling minute (`challenges_per_minute`, default 60; `0` disables). Audit
+records rotate by size (`audit_max_bytes`, default 10 MiB; `audit_backups`, default 5).
 
 ## Example
 

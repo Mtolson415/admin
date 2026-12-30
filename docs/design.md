@@ -55,9 +55,21 @@ rotation: assume the enrolled keys may be compromised and re-enroll.
 Installed layout: package under `/usr/lib/admind/admind`, wrappers
 `/usr/local/bin/admin`, `/usr/libexec/admind-broker`, `/usr/libexec/admind-keys`,
 `/usr/libexec/admind-luks`, `/usr/libexec/admind-recover`, `/usr/libexec/admind-doctor`,
-config `/etc/admind/config.json`, registry `/etc/admind/credentials.json`, audit
-`/var/log/admind/audit.jsonl`, state `/var/lib/admind/provision`, unit
-`/etc/systemd/system/admind.service` (creates `/run/admind/sock`).
+`/usr/libexec/admind-provision`, config `/etc/admind/config.json`, registry
+`/etc/admind/credentials.json`, audit `/var/log/admind/audit.jsonl` (rotated with
+backups), state `/var/lib/admind/provision`, unit `/etc/systemd/system/admind.service`
+(creates `/run/admind/sock`). Installed paths are relabeled with `restorecon -RF`.
+
+Config fields of note: `nonce_ttl`, `cleanup_grace`, `max_connections`,
+`challenges_per_minute`, `audit_max_bytes`, `audit_backups` (all have defaults in
+`admind.broker`). The broker launches TTY commands through `admind/spawn.py`, a tiny
+helper that creates the session, acquires the controlling PTY, and execs the target, so
+the threaded broker never runs Python between fork and exec.
+
+LUKS discovery walks the `lsblk --json --paths` block stack. Every mounted data volume
+except `/boot` and `/boot/efi` and every active non-zram swap device must have a crypt
+layer in its stack. Offline doctor parses fstab/crypttab and GRUB cmdline files instead
+of the live `/proc` and `/sys`.
 
 ## Request flow
 
