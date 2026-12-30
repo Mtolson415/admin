@@ -90,9 +90,20 @@ def build_parser():
     return parser
 
 
+def shield_positional(argv, command):
+    """Allow a base64url credential id that begins with '-' after 'revoke'."""
+    argv = list(argv)
+    if command in argv:
+        index = argv.index(command)
+        if index + 1 < len(argv) and argv[index + 1] != "--" and argv[index + 1].startswith("-"):
+            argv.insert(index + 1, "--")
+    return argv
+
+
 def main(argv=None):
     parser = build_parser()
-    args = parser.parse_args(argv)
+    raw = list(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(shield_positional(raw, "revoke"))
     if os.geteuid() != 0 and not os.environ.get("ADMIND_KEYS_ALLOW_NON_ROOT"):
         parser.error("admind-keys must run as root (run it through the broker)")
     try:

@@ -115,6 +115,22 @@ class KeysCliTests(unittest.TestCase):
         events = audit.read(self.audit_path)
         self.assertEqual(events[-1]["event"], "key.enroll")
 
+    def test_revoke_credential_id_with_leading_dash(self):
+        from admind import protocol
+        dash_key = SoftAuthenticator.generate()
+        dash_id = "-" + dash_key.credential_id
+        entry = dict(self.registry.find(self.key.credential_id))
+        entry["id"] = dash_id
+        self.registry.add(entry)
+        import io
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = keys.main(self._args("revoke", dash_id))
+        self.assertEqual(code, 0)
+        self.assertIsNotNone(self.registry.find(dash_id)["revoked_at"])
+        self.assertIn("Revoked key", out.getvalue())
+
     def test_revoke(self):
         import io
         from contextlib import redirect_stdout
