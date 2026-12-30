@@ -8,10 +8,16 @@
 showing and signing its exact command line, then touching a FIDO2 key. There is no
 admin Unix account, no password, no `sudo` timestamp, and no root shell left behind.
 
+## Project status
+
+`main` now carries the **0.2.0-dev** `admind` rewrite that replaced the 0.1.0
+launcher/`setup.py` preview (both are removed; the old flow is in git history). The
+`SecImp` branch is merged and aligned with `main`.
+
 > [!WARNING]
-> **0.2.0-dev preview.** The hardware release gates in [SECURITY.md](SECURITY.md)
-> have not been run yet. Provision only a disposable Fedora VM with USB passthrough
-> and two physical keys until the checklist passes on your hardware.
+> The hardware release gates in [SECURITY.md](SECURITY.md) have not been run yet.
+> Provision only a disposable Fedora VM with USB passthrough and two physical keys
+> until the checklist passes on your hardware.
 
 ## What it does
 
@@ -47,11 +53,26 @@ The regular user's own login and desktop session are out of scope.
 
 See [docs/protocol.md](docs/protocol.md) for the signed structure and messages.
 
+## Repository layout
+
+| Path | Purpose |
+| --- | --- |
+| `admind/broker.py`, `transport.py` | Root broker: challenge/verify/execute, PTY and pipe relay, session cleanup. |
+| `admind/client.py` | `admin` client: exact-command prompt, touch approval, I/O streaming. |
+| `admind/protocol.py`, `ecdsa.py` | Canonical signed request, assertion verification (stdlib P-256), registry, audit. |
+| `admind/fido2_backend.py`, `fake_backend.py` | Touch-only CTAP2 backend (`python3-fido2`) and software test authenticator. |
+| `admind/keys.py`, `luks.py`, `lifecycle.py` | Approved-command key lifecycle: registry credentials and LUKS keyslots. |
+| `admind/recover.py` | Offline recovery-medium key management. |
+| `admind/provision/` | Fedora provisioner (`plan`/`apply`/`restore`) and rollback transaction. |
+| `admind/doctor.py` | Read-only drift verification. |
+| `tests/` | Dependency-free unit/integration suite (CI runs it on push and PR). |
+
 ## Provisioning (disposable Fedora VM first)
 
-Requirements: UEFI Secure Boot enabled, LUKS2 root with encrypted swap, one or more
-FIDO2 keys with **no PIN set**, a regular unprivileged user, `python3-fido2` installed,
-and GRUB2 at `/boot/grub2`. Run from a trusted root console in a checkout:
+Requirements: Fedora, Python 3.10 or newer, UEFI Secure Boot enabled, LUKS2 root with
+encrypted swap, one or more FIDO2 keys with **no PIN set**, a regular unprivileged user,
+`python3-fido2` installed, and GRUB2 at `/boot/grub2`. Run from a trusted root console
+in a checkout:
 
 ```sh
 python3 -I -m admind.provision plan  --user alice --keys 2
@@ -109,8 +130,9 @@ python3 -B -m unittest discover -s tests -v
 ```
 
 The suite is dependency-free and runs against a software authenticator, a temporary
-root, and a simulated Fedora command layer; it needs no root and no hardware. The real
-FIDO2 backend uses `python3-fido2` lazily. Hardware validation is a separate gate.
+root, and a simulated Fedora command layer; it needs no root and no hardware. GitHub
+Actions runs the same command on every push and pull request. The real FIDO2 backend
+uses `python3-fido2` lazily. Hardware validation is a separate gate.
 
 ---
 
