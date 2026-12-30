@@ -50,6 +50,29 @@ and to mutating `admind-luks`/`admind-recover` commands (`--unlock-key-file` or 
 TTY prompt); on the loopback image the key file was used as the existing unlock
 secret.
 
+## Reproducible CI and virtual-authenticator results
+
+The GitHub Actions workflow `.github/workflows/test.yml` installs `fido2` into a
+temporary directory and runs the dependency-free suite plus the in-process virtual-key
+integration tests. Results for the release-candidate baseline:
+
+| Field | Result |
+| --- | --- |
+| Candidate commit | `ac01b99bb57f796b437aeed6a28ff9ab482dba21` |
+| Workflow run | <https://github.com/Mtolson415/admin/actions/runs/52699953468> |
+| Date | 2026-12-30 |
+| Command | `PYTHONPATH="$RUNNER_TEMP/pylibs" python3 -B -m unittest discover -s tests -v` |
+| Unit/integration total | 186 executed, 0 skipped, 0 failed (`Ran 186 tests in 17.113s`, `OK`) |
+| In-process virtual-key tests | `tests/test_virtual_fido.py` and `tests/test_virtual_fido_fido2.py` executed; all 3 tests in `test_virtual_fido_fido2.py` passed with the real `python-fido2` backend |
+
+Virtual-authenticator results are software results, separate from the physical-key
+hardware gates in `SECURITY.md`. Running the suite locally without `fido2` importable
+skips the 3 tests in `tests/test_virtual_fido_fido2.py`; that skips the integration
+check and leaves the real-`python-fido2` virtual-key result unverified. Install
+`python3-fido2` (or use the CI command above) before recording a virtual-key result.
+The Fedora 45 Cloud VM uhid results in the previous section are a separate manual VM
+tier and do not replace physical-key or boot-time checks.
+
 ## Tier 1: real python-fido2 in-process (no root)
 
 `tests/test_virtual_fido_fido2.py` feeds the virtual key's HID frames into real
