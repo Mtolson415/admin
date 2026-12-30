@@ -1,89 +1,116 @@
-[![admin — Linux command launcher by Michael Tolson. View source](docs/mt-dark.svg)](./admin)
+[![admind — touch-only FIDO2 administration for Fedora by Michael Tolson. View design](docs/mt-dark.svg)](docs/design.md)
 
-[Quick start](#use-an-existing-administrator) · [Fedora lab](#fedora-lab-setup) · [Release gates](SECURITY.md#release-gates) · [Development](#development)
+[Design](docs/design.md) · [Protocol](docs/protocol.md) · [Runbook](docs/runbook.md) · [Security model](SECURITY.md)
 
-# admin
+# admind
 
-**Keep your daily account out of privileged groups.** Run an individual command through a dedicated administrator using the host’s existing `su` and `sudo` policies.
+**The security key is the administrator.** Run one command at a time as root after
+showing and signing its exact command line, then touching a FIDO2 key. There is no
+admin Unix account, no password, no `sudo` timestamp, and no root shell left behind.
 
 > [!WARNING]
-> **0.1.0 preview** · The optional Fedora provisioner is experimental and has not passed live hardware or lockout testing. You can use the launcher without it.
+> **0.2.0-dev preview.** The hardware release gates in [SECURITY.md](SECURITY.md)
+> have not been run yet. Provision only a disposable Fedora VM with USB passthrough
+> and two physical keys until the checklist passes on your hardware.
+
+## What it does
+
+- **Touch at boot.** LUKS2 full-disk encryption unlocks only from enrolled FIDO2
+  keyslots (touch, no PIN) or the generated offline recovery key. TPM auto-unlock and
+  passphrase keyslots are removed during provisioning.
+- **Touch every command.** `admin COMMAND [ARG ...]` resolves the executable to an
+  absolute path, displays the exact command, working directory, and environment
+  overrides, and asks the key for a signature over that request. One touch authorizes
+  one invocation and its process tree.
+- **No administrator account.** Root is locked; `su`, `sudo`, and `pkexec` lose their
+  setuid bit; admin-equivalent groups are stripped from the regular user; `debug-shell`
+  is masked; GRUB is password-protected; `PermitRootLogin no` is installed if sshd is
+  present.
+- **The key is the admin identity.** A small root broker (`admind.service`) keeps a
+  registry of active FIDO2 credentials. Every request carries a single-use nonce and a
+  short expiry; assertions are verified locally with no network dependency.
+- **Key lifecycle from an approved command.** Add a spare key, revoke a lost one, or
+  wipe a LUKS keyslot through the broker itself. Offline recovery with the LUKS
+  recovery key is key management only, never a shell.
+- **Drift verification.** `admind-doctor` checks every lock-down property read-only.
+
+The regular user's own login and desktop session are out of scope.
 
 ## How a command runs
 
 | Step | What happens |
 | --- | --- |
-| `admin` | Selects the dedicated account and passes the command and its arguments unchanged. |
-| `su --pty` | Switches to that account in a separate terminal session. |
-| `sudo -k` | Ignores cached credentials and checks the administrator’s policy before running the command. |
+| `admin /usr/bin/id -u` | The regular user's client resolves the executable, captures `cwd` and safe environment variables, and asks the broker for a challenge. |
+| Challenge | The broker binds the exact `argv`, `cwd`, `env`, UID, host ID, a 128-bit nonce, and a 60-second expiry. |
+| Touch | The client prints the command and asks the key to sign the challenge (`getAssertion`, presence only). |
+| Execute | The broker verifies the assertion against the registry, consumes the nonce, executes the command without a shell as one process tree, proxies output (PTY for interactive tools), cleans up the session, and logs the request and exit. |
 
-The host’s PAM configuration determines whether you need a hardware key. If both steps require a touch, expect two prompts.
+See [docs/protocol.md](docs/protocol.md) for the signed structure and messages.
 
-## Use an existing administrator
+## Provisioning (disposable Fedora VM first)
 
-Inspect the script, then run it from the checkout. Replace aliceadmin with
-your dedicated account. Start with a harmless identity check.
-
-```sh
-./admin --version
-env ADMIN_USER=aliceadmin ./admin /usr/bin/id -u
-```
-
-A successful elevation prints 0. For a system install, copy the reviewed
-launcher from a trusted checkout as root with
-`install -m 0755 admin /usr/local/bin/admin`. Put the account name on a
-single newline-terminated line in a root-owned /etc/admin-user file or set
-ADMIN_USER in your shell. The environment takes precedence.
-Check for a same-name shell function or alias before using the bare command.
+Requirements: UEFI Secure Boot enabled, LUKS2 root with encrypted swap, one or more
+FIDO2 keys with **no PIN set**, a regular unprivileged user, `python3-fido2` installed,
+and GRUB2 at `/boot/grub2`. Run from a trusted root console in a checkout:
 
 ```sh
-admin /usr/bin/systemctl status sshd
+python3 -I -m admind.provision plan  --user alice --keys 2
+python3 -I -m admind.provision apply --user alice --keys 2
 ```
 
-Use Bash, Zsh or Fish with Linux util-linux su and sudo. The administrator
-must have a usable shell and sudo permissions. Keep the daily account out of
-privileged groups. A PTY can
-change buffering and line endings. Use an interactive terminal.
-
-To uninstall, remove only the installed launcher and any manually created
-configuration file. Restore provisioned policy first if applicable.
-
-## Fedora lab setup
-
-Read [SECURITY.md](SECURITY.md) first. Use a disposable Fedora VM with USB
-passthrough, snapshot, separate recovery console and an existing local wheel
-administrator. Install pam-u2f, pamu2fcfg, pamtester, sudo and restorecon.
-Review the PAM files and sudoers first. Run the preview without privileges.
+`apply` is transactional: it installs the broker, enrolls each key into the broker
+registry and a LUKS keyslot, generates and tests a recovery key, self-tests every key
+through the broker, then locks root, removes setuid and admin-group access, sets the
+GRUB password, and verifies the result. Any failure before the final irreversible step
+rolls back files, units, group memberships, setuid bits, and the new LUKS keyslots:
 
 ```sh
-python3 -I setup.py plan --user aliceadmin --mode pin
+python3 -I -m admind.provision restore
 ```
 
-| Mode | Key requirement |
-| --- | --- |
-| touch | Physical presence only |
-| pin (default) | Presence and key PIN |
-| uv | Presence and built-in user verification, such as biometrics |
+Continue with the manual hardware checklist and the full [runbook](docs/runbook.md):
+firmware password, locked boot order, recovery-key boot test, and key custody.
 
-Use two distinct compatible keys. Connect only the requested device for each
-enrollment and test. The script cannot prove two registrations came from
-different physical devices. From a trusted root console in the VM, run
-`python3 -I setup.py apply --user aliceadmin --mode pin`.
-It saves original PAM files in /var/lib/admin-fido, tests each registration
-with pamtester and installs the selected policy. Existing direct pam_u2f
-rules in su or sudo cause a refusal.
+## Daily use
 
-Before typing KEEP, use a second terminal to verify each key independently,
-failure without a key, and denied direct logins. If time expires, let it
-restore and review the results. To restore manually from the recovery
-console run `python3 -I setup.py restore`. Review and archive the retained
-backup outside the state directory before another attempt.
+```sh
+admin /usr/bin/id -u                     # approve with a touch; prints your uid
+admin /usr/bin/systemctl restart sshd    # exact command shown before the touch
+admin /bin/sh -c 'journalctl -b -p err'  # interactive tools get a PTY
+```
+
+The process tree is covered by that one authorization. `admin /bin/bash` is an
+authorized root bash for that invocation: arbitrary single commands include shells
+(see the limitations in [SECURITY.md](SECURITY.md)).
+
+## Key lifecycle and recovery
+
+```sh
+admin /usr/libexec/admind-keys list
+admin /usr/libexec/admind-luks list
+```
+
+- **Add a key:** `admin /usr/libexec/admind-luks enroll` (touch existing key to approve,
+  swap to the new key at the prompt, touch new key), then
+  `admin /usr/libexec/admind-keys enroll --label "spare"` the same way.
+- **Revoke a lost key:** `admin /usr/libexec/admind-keys revoke <id>` and wipe its LUKS
+  keyslot with `admin /usr/libexec/admind-luks wipe-slot N` (slot mapping is recorded
+  in `/var/lib/admind/provision/manifest.json`).
+- **Lose every key:** boot a trusted Fedora medium, unlock and mount the root with the
+  recovery key, and use `admind-recover --root /mnt/sysroot --device DEV enroll` to add
+  a new key. Treat any recovery-key use as a compromise and rotate.
+
+Detailed steps, including the recovery-medium workflow, are in [docs/runbook.md](docs/runbook.md).
 
 ## Development
 
-Run `python3 -B tests.py`. The suite uses simulated su and sudo, temporary
-files and policy checks. CI installs all three caller shells. Hardware
-validation is separate. See [release gates](SECURITY.md#release-gates).
+```sh
+python3 -B -m unittest discover -s tests -v
+```
+
+The suite is dependency-free and runs against a software authenticator, a temporary
+root, and a simulated Fedora command layer; it needs no root and no hardware. The real
+FIDO2 backend uses `python3-fido2` lazily. Hardware validation is a separate gate.
 
 ---
 

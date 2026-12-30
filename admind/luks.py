@@ -86,6 +86,8 @@ def build_parser():
     sub.add_parser("list", help="list LUKS keyslots and tokens")
     p_enroll = sub.add_parser("enroll", help="enroll the connected FIDO2 key for boot unlock (touch)")
     p_enroll.add_argument("--label", default="")
+    p_enroll.add_argument("--no-prompt", action="store_true",
+                          help="do not wait for a key swap prompt (scripted use)")
     p_wipe = sub.add_parser("wipe-slot", help="remove a LUKS keyslot")
     p_wipe.add_argument("slot")
     p_wipe.add_argument("--force", action="store_true")
@@ -104,7 +106,14 @@ def main(argv=None):
         if args.command == "list":
             print(json.dumps(tool.list(args.device), indent=2, sort_keys=True))
         elif args.command == "enroll":
-            print("Touch the FIDO2 key that should unlock the disk.")
+            if not args.no_prompt:
+                print(
+                    "Approved. Disconnect the approving key, connect ONLY the new key, "
+                    "then press Enter to enroll it for boot unlock.",
+                    flush=True,
+                )
+                input()
+            print("Touch the FIDO2 key that should unlock the disk.", flush=True)
             new = tool.enroll(args.device, label=args.label)
             print("Enrolled LUKS keyslot(s): " + ", ".join(new))
         elif args.command == "wipe-slot":

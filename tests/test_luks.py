@@ -24,7 +24,7 @@ class LuksToolTests(unittest.TestCase):
         info = self.tool.list()
         self.assertEqual(info["device"], "/dev/nvme0n1p3")
         self.assertEqual(info["slots"], ["0", "1"])
-        self.assertEqual(info["tokens"], [{"type": "luks2"}])
+        self.assertEqual(info["tokens"], [{"type": "luks2", "keyslots": ["0"]}])
 
     def test_enroll(self):
         new = self.tool.enroll(label="spare")

@@ -106,7 +106,7 @@ class KeysCliTests(unittest.TestCase):
         from contextlib import redirect_stdout
         out = io.StringIO()
         with mock.patch("admind.fido2_backend.Fido2Authenticator.enroll", fake_enroll), redirect_stdout(out):
-            code = keys.main(self._args("enroll", "--label", "second key"))
+            code = keys.main(self._args("enroll", "--label", "second key", "--no-prompt"))
         self.assertEqual(code, 0)
         self.assertEqual(captured["label"], "second key")
         self.assertEqual(captured["exclude"], [self.key.credential_id])

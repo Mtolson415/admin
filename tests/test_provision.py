@@ -26,7 +26,7 @@ class FakeSystem:
         self.calls = []
         self.root_locked = False
         self.slots = {"0": {"type": "luks2"}, "1": {"type": "luks2"}}
-        self.tokens = {"0": {"type": "luks2"}}
+        self.tokens = {"0": {"type": "luks2", "keyslots": ["0"]}}
         self.next_slot = 2
         self.recovery_key = "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE-FFFFF"
         self.fido2_enrollments = 0
@@ -76,13 +76,13 @@ class FakeSystem:
         if cmd == "systemd-cryptenroll":
             if "--fido2-device=auto" in args:
                 self.slots[str(self.next_slot)] = {"type": "systemd-fido2"}
-                self.tokens[str(self.next_slot)] = {"type": "systemd-fido2"}
+                self.tokens[str(self.next_slot)] = {"type": "systemd-fido2", "keyslots": [str(self.next_slot)]}
                 self.next_slot += 1
                 self.fido2_enrollments += 1
                 return self._ok(argv, check, out="touch confirmed\n")
             if "--recovery-key" in args:
                 self.slots[str(self.next_slot)] = {"type": "systemd-recovery"}
-                self.tokens[str(self.next_slot)] = {"type": "systemd-recovery"}
+                self.tokens[str(self.next_slot)] = {"type": "systemd-recovery", "keyslots": [str(self.next_slot)]}
                 self.next_slot += 1
                 return self._ok(argv, check, out=f"To unlock: {self.recovery_key}\n")
             wipe = [a for a in args if a.startswith("--wipe-slot=")]

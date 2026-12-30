@@ -46,10 +46,18 @@ rotation: assume the enrolled keys may be compromised and re-enroll.
 | `admind.fido2_backend` | regular user process | CTAP2 `makeCredential` / `getAssertion` over HID using `python3-fido2`. Discoverable credentials, no UV/PIN. |
 | `admind.registry` | broker, provisioner | `/etc/admind/credentials.json`, root-owned `0600`, schema v1 with `role` and reserved `uid_level`. |
 | `admind.audit` | broker, provisioner | Append-only JSON lines under `/var/log/admind/`. |
-| `admind.provision.fedora` | root console | LUKS keyslots, boot-chain checks, broker install, root/admin removal. |
-| `admind.lifecycle` | broker / recovery | Enroll, revoke, list keys; kill matching LUKS keyslot. |
+| `admind.provision.fedora` | root console | LUKS keyslots, boot-chain checks, broker install, root/admin removal, transactional rollback. |
+| `admind.lifecycle`, `admind.keys` | broker-approved command | Enroll, revoke, list broker credentials. |
+| `admind.luks` | broker-approved command | List LUKS slots, enroll a new key for boot unlock, wipe a slot, add a recovery key. |
 | `admind.recover` | root on trusted medium | Offline key management after unlocking LUKS with the recovery key. |
 | `admind.doctor` | root / trusted medium | Read-only drift verification. |
+
+Installed layout: package under `/usr/lib/admind/admind`, wrappers
+`/usr/local/bin/admin`, `/usr/libexec/admind-broker`, `/usr/libexec/admind-keys`,
+`/usr/libexec/admind-luks`, `/usr/libexec/admind-recover`, `/usr/libexec/admind-doctor`,
+config `/etc/admind/config.json`, registry `/etc/admind/credentials.json`, audit
+`/var/log/admind/audit.jsonl`, state `/var/lib/admind/provision`, unit
+`/etc/systemd/system/admind.service` (creates `/run/admind/sock`).
 
 ## Request flow
 
@@ -106,6 +114,10 @@ See [protocol.md](protocol.md). The signed structure is the canonical JSON of:
   shells. Preventing that requires command policy (an allowlist), which conflicts with
   arbitrary commands. The process tree remains covered by the one authorization, and
   the shell ends with the invocation.
+- **Approved content is not signed, only the path.** Approving a script under a
+  user-writable path authorizes whatever that path executes at launch time. The key
+  holder can always run arbitrary commands anyway; the displayed path is not a review of
+  file contents.
 - **Compromised host.** Malware in the regular user's session can rewrite the prompt,
   keylog input, and relay a request the human then touches. There is no trusted display
   in this build. The signed binding stops an attacker from substituting a different
@@ -122,3 +134,7 @@ See [protocol.md](protocol.md). The signed structure is the canonical JSON of:
   works.
 - **Data loss.** Losing every enrolled key and the recovery key loses the data. This is
   the intended fail-closed outcome.
+- **Boot/firmware and hardware validation are separate gates.** The provisioner sets a
+  GRUB password, but firmware passwords, boot order, and the real CTAP2/boot/recovery
+  paths must be validated on hardware per the checklist in `SECURITY.md`; CI uses a
+  software authenticator and a simulated command layer.

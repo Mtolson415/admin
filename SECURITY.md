@@ -1,61 +1,128 @@
 # Security model
 
-> **0.2.0-dev (SecImp branch).** The staged replacement for the 0.1.0 preview is
-> `admind`: a root broker, a touch-only FIDO2 key as the sole administrator, no admin
-> Unix account, no `su`/`sudo` path for humans, and LUKS FIDO2 unlock at boot. See
-> [docs/design.md](docs/design.md), [docs/protocol.md](docs/protocol.md) and
-> [docs/runbook.md](docs/runbook.md). The 0.1.0 launcher and `setup.py` provisioner
-> below are legacy and remain only until the new flow replaces them.
+`admind` makes a FIDO2 security key the administrator of one Fedora machine. There is
+no admin Unix account, no password elevation, and no persistent root shell provided by
+the service. This file states what that does and does not protect against.
 
-## Touch-only trust anchor
+## Trust anchor: touch-only presence
 
-The physical key is the single factor. A stolen key is administrative access until
-it is revoked; keys must be kept physically safe, apart from the machine. PIN and
-built-in user verification are not requested; keys with a configured PIN are refused
-at enrollment. A FIDO2 assertion still proves possession of a non-exportable
-credential over a single-use challenge, so nothing reusable is written to disk or
-left in memory. The LUKS recovery key is a global offline secret: keep it offline,
-apart from the machine, and rotate enrolled keys after any use.
+- The physical key is the single factor. Custody is the security boundary: anyone
+  holding an enrolled key can approve any command. Keep keys physically safe and apart
+  from the machine.
+- PIN and built-in user verification are not requested. Keys with a configured PIN are
+  refused at enrollment (`clientPin` true).
+- A stolen key is administrative access until it is revoked. Use a spare key to revoke
+  the lost credential and wipe its LUKS keyslot; if no working key remains, use the
+  recovery-key path and then rotate every key.
+- A FIDO2 assertion still proves possession of a non-exportable credential over a
+  single-use challenge bound to the exact command. Nothing reusable for administration
+  is written to disk or left in memory.
 
-## 0.1.0 legacy launcher
+## Recovery key
 
-The launcher is a convenience command. Anyone can invoke su and sudo
-directly. A compromised desktop can replace a user-controlled launcher,
-change arguments or prompt for an unexpected touch. A key does not display
-or sign the intended command for human inspection. Touch alone does not
-identify the person holding the device. Prefer PIN or built-in verification.
+- The generated LUKS recovery key is a passphrase keyslot that decrypts the whole disk.
+  Anyone with the recovery key and the machine can modify the installed system offline,
+  including the broker registry. Treat it as the most sensitive secret in the system:
+  record it once, store it offline and apart from the machine.
+- Using the recovery key is treated as a compromise. Enroll fresh keys, revoke all
+  previous credentials, and wipe their LUKS keyslots (and the old recovery slot after a
+  new recovery key is recorded).
+- Losing every enrolled key and the recovery key loses the data.
 
-## Scope of the experimental policy
+## What the broker enforces
 
-* The configured account must authenticate through pam_u2f for the su and
-  sudo auth stacks. Failure stops that stack. Other accounts retain their
-  existing rules. A sudoers drop-in requests a zero timestamp timeout.
-  Review NOPASSWD, alternate sudo policies, privileged groups and other
-  authorization paths independently. The tool cannot enforce prompts when
-  PAM is skipped. A privileged shell can run multiple commands.
-* PAM account checks deny root and the administrator on installed services
-  listed in setup.py. SSH requires UsePAM yes. Unlisted services, SSH without
-  PAM, rescue boot, existing sessions and later installed services are outside
-  coverage. The root identity and account passwords are not deleted or locked.
-  Normal login and disk unlock are not converted to FIDO2.
-* su must still be able to start a shell. A key holder can also use su
-  interactively. This is not a command-only account. Setting nologin can
-  break elevation.
-* Only use stock, regular Fedora PAM files in a disposable VM. No concurrent
-  edits. Rollback handles caught exceptions and an unconfirmed 180-second
-  prompt while the process runs. Power loss, a killed process, disk errors
-  and failed restores require manual recovery. Restore can replace edits
-  made after installation. Preserve the VM snapshot and separate root console.
+- The signed structure covers protocol version, action, exact argv, cwd, allowed
+  environment overrides, TTY request, requesting UID, host ID, nonce, issue time, and
+  expiry. Requests are canonical JSON hashed into the FIDO2 challenge.
+- The broker checks `SO_PEERCRED` equals the single configured requester UID, checks
+  the active credential in the root-owned registry, requires the user-presence flag and
+  the `admind.local` relying-party hash, consumes the nonce, and rejects expired
+  challenges before execution.
+- Executables are resolved to absolute paths by the client and executed directly with no
+  shell. The environment is fixed (`PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `HOME=/root`,
+  `USER=root`, `LOGNAME=root`, `SHELL=/bin/sh`) plus at most five allowlisted display
+  variables.
+- Non-interactive requests use pipes with framed I/O. TTY requests get a PTY; window
+  size and signals travel through the terminal. When the main process exits, remaining
+  processes in that kernel session are terminated. A client disconnect terminates the
+  session.
+- Every allowed command, exit, denial, key change, and recovery action is appended as
+  JSON lines under `/var/log/admind/audit.jsonl` (root-owned, `0600`).
+
+## Lock-down and provisioning
+
+- Provisioning requires UEFI Secure Boot enabled, LUKS2 root, encrypted swap with no
+  hibernation resume device, no pre-existing FIDO2/recovery/TPM LUKS tokens, no other
+  administrator accounts or admin-group members, no `NOPASSWD` sudo rules, no local
+  polkit rule granting the requester admin, and no root autologin.
+- It locks root, removes the regular user from admin-equivalent groups, removes the
+  setuid bit from `su`, `sudo`, `sudoedit`, `pkexec`, and `doas`, masks
+  `debug-shell.service`, sets a GRUB password and rebuilds the GRUB config, and installs
+  `PermitRootLogin no` for sshd when present.
+- The transaction manifest and backups live in root-only `/var/lib/admind/provision`.
+  Failures before old LUKS keyslots are wiped roll back files, units, groups, setuid
+  bits, root lock, and added LUKS keyslots. Removing pre-existing LUKS keyslots is
+  irreversible and happens only after final verification and an explicit `WIPE`.
+- A committed transaction is never rolled back automatically: its new keyslots are the
+  only way to unlock the disk.
+
+## Known limitations
+
+- **A single command can be a shell.** `admin /bin/bash` runs a root shell for that
+  invocation after one touch. The broker never opens a shell implicitly and has no
+  `sudo -i` mode. Tools that spawn shells remain covered by the same invocation. A hard
+  no-shell guarantee requires a command allowlist, which conflicts with arbitrary
+  commands.
+- **Approved content is not signed, only the path.** Approving a script under a
+  user-writable path authorizes whatever that path executes at launch time. The key
+  holder can always run arbitrary commands anyway; do not treat the displayed path as a
+  review of file contents.
+- **A compromised host wins.** Malware in the regular user's session can rewrite the
+  prompt, keylog input, and ask for a touch on a command of its choosing. The binding
+  stops substituting a different command after a touch, not social engineering. There
+  is no trusted display.
+- **Detached processes.** Programs started through systemd, or that double-fork and call
+  `setsid`, leave the invocation's session and are managed by their service manager,
+  not by the broker.
+- **Local audit is root-writable.** Append-only JSON lines can be altered by anything
+  that compromises root. Off-host log shipping is a fleet feature.
+- **Sign counters are not enforced.** Non-exportable credentials make cloning
+  impractical; omitting the counter check keeps counter-less devices working.
+- **Boot-menu and firmware checks are partly manual.** The provisioner sets a GRUB
+  password and rebuilds the GRUB config, but firmware passwords, boot order, and the
+  actual recovery-key boot path must be verified by a human.
+- **LUKS key/slot mapping.** The broker credential and the LUKS keyslot created from the
+  same key during provisioning are recorded together in the transaction manifest. A
+  manually enrolled replacement key must be tracked by the operator until its slot is
+  verified and old slots are wiped.
+- **Hardware validation is pending.** `python3-fido2` is an external Fedora package and
+  the real CTAP2 backend, boot unlock, and recovery flows have only been exercised
+  through injected test doubles in CI.
 
 ## Release gates
 
-Before production use, test on enforcing Fedora with both physical keys in
-each supported mode. Check wrong PIN, unsupported verification, cancellation,
-unplugged keys, two successive elevations, direct console, graphical and SSH
-logins, reboot, SELinux labels, expired confirmation and offline recovery.
-Verify a failed apply leaves the original policy intact. Test alternate login
-paths and existing sudo grants. Do not assume successful unit tests establish
-system-wide passwordless enforcement.
+Before using this on a machine you care about, run the hardware checklist on enforcing
+Fedora UEFI Secure Boot with physical keys in a disposable VM:
 
-Report vulnerabilities privately to the maintainer. Never include key mappings,
-PINs or recovery secrets in public issues.
+1. Fresh encrypted install; `plan` changes nothing; `apply` succeeds with two keys.
+2. Every boot requires a key touch; booting without a key offers only the recovery-key
+   prompt (no TPM/passphrase bypass) and requires the recovery key.
+3. `admin /usr/bin/id -u` succeeds only with an enrolled key touch; wrong key, unplugged
+   key, timeout, tampered request, and replay all fail and are audited.
+4. Interactive tools work in the PTY (editor, pager, top-style tool) with correct
+   window size, Ctrl-C, and exit codes; disconnect kills the session.
+5. After provisioning: `su`, `sudo`, `pkexec`, root SSH, root console login,
+   rescue/single-user, `debug-shell`, and editing the GRUB menu are all unavailable.
+6. Failure injection at recovery-key confirmation, self-test, GRUB setup, and old-slot
+   wipe behaves as designed (rollback before the irreversible step; no lockout after).
+7. Add a spare key via `admind-luks enroll` + `admind-keys enroll`, revoke a lost key,
+   wipe its LUKS slot, and boot with the remaining key.
+8. Lose every key, recover from a trusted medium with the recovery key, enroll a new
+   key, and rotate old credentials and slots.
+9. `admind-doctor` (live and `--offline`) is clean; package updates that restore setuid
+   bits or add admin groups are detected.
+
+## Reporting
+
+Report vulnerabilities privately to the maintainer. Never include key material, key
+mappings, recovery keys, or audit secrets in public issues.

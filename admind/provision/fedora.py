@@ -105,6 +105,9 @@ class FedoraAdapter:
             return Path("/") / rel
         return self.root / rel
 
+    def system_path(self, path):
+        return self._p(path)
+
     def run(self, argv, **kwargs):
         return self.runner(argv, **kwargs)
 
@@ -427,6 +430,7 @@ class FedoraAdapter:
         txn.write_file(self._p("/usr/libexec/admind-keys"), self._wrapper("keys"), 0o755)
         txn.write_file(self._p("/usr/libexec/admind-luks"), self._wrapper("luks"), 0o755)
         txn.write_file(self._p("/usr/libexec/admind-recover"), self._wrapper("recover"), 0o755)
+        txn.write_file(self._p("/usr/libexec/admind-doctor"), self._wrapper("doctor"), 0o755)
         txn.write_file(self._p("/usr/local/bin/admin"), self._wrapper("client"), 0o755)
         txn.ensure_dir(self._p("/etc/admind"), 0o755)
         txn.ensure_dir(self._p("/var/log/admind"), 0o700)

@@ -293,6 +293,7 @@ class Provisioner:
             txn.expect_created(registry.path)
             txn.expect_created(audit_path)
             enrolled_entries = []
+            enrollments = []
             for index in range(1, key_count + 1):
                 label = f"admin key {index}"
                 self.console.print(
@@ -321,14 +322,17 @@ class Provisioner:
                 if not new_slots:
                     raise ProvisionError("LUKS enrollment did not create a new keyslot")
                 txn.record_luks_slot(device, new_slots)
+                enrollments.append({
+                    "credential_id": entry["id"], "label": label, "luks_slots": new_slots,
+                })
 
             before = {str(s) for s in a.luks_slots(device)}
             recovery_key = a.luks_enroll_recovery(device)
             after = {str(s) for s in a.luks_slots(device)}
-            new_slots = sorted(after - before)
-            if not new_slots:
+            recovery_slots = sorted(after - before)
+            if not recovery_slots:
                 raise ProvisionError("LUKS recovery enrollment did not create a new keyslot")
-            txn.record_luks_slot(device, new_slots)
+            txn.record_luks_slot(device, recovery_slots)
             if not isinstance(recovery_key, str) or not recovery_key:
                 raise ProvisionError("no LUKS recovery key was returned")
             self.console.print("LUKS recovery key (record it and store it offline, apart from this machine):")
@@ -385,6 +389,8 @@ class Provisioner:
             txn.manifest["phase"] = "committed"
             txn.manifest["luks_old_slots_wiped"] = old_slots
             txn.manifest["keys"] = [entry["id"] for entry in enrolled_entries]
+            txn.manifest["enrollments"] = enrollments
+            txn.manifest["recovery_slots"] = recovery_slots
             txn.save()
             return {
                 "user": user_info,

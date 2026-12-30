@@ -32,6 +32,13 @@ def cmd_enroll(args):
 
     registry = _registry(args)
     exclude = [entry["id"] for entry in registry.active()]
+    if not args.no_prompt:
+        print(
+            "Approved. Disconnect the approving key, connect ONLY the new key, "
+            "then press Enter to enroll it.",
+            flush=True,
+        )
+        input()
     try:
         credential = Fido2Authenticator().enroll(args.label, exclude_ids=exclude)
     except Fido2Error as exc:
@@ -74,6 +81,8 @@ def build_parser():
     p_list.set_defaults(func=cmd_list)
     p_enroll = sub.add_parser("enroll", help="enroll a new FIDO2 key (touch it when prompted)")
     p_enroll.add_argument("--label", required=True)
+    p_enroll.add_argument("--no-prompt", action="store_true",
+                          help="do not wait for a key swap prompt (scripted use)")
     p_enroll.set_defaults(func=cmd_enroll)
     p_revoke = sub.add_parser("revoke", help="revoke a credential id")
     p_revoke.add_argument("credential_id")
