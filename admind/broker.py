@@ -640,7 +640,244 @@ class Broker:
         conn.close()
 
     def _run_tty(self, conn, request, extra, entry):
-        raise NotImplementedError("PTY support is added in Stage 4")
+        import fcntl
+        import pty
+        import termios
+
+        env = self._make_env(request["env"])
+        rows = extra.get("rows", 24)
+        cols = extra.get("cols", 80)
+        master_fd, slave_fd = pty.openpty()
+        try:
+            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+            def preexec():
+                os.setsid()
+                fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+            try:
+                child = subprocess.Popen(
+                    request["argv"],
+                    cwd=request["cwd"],
+                    env=env,
+                    stdin=slave_fd,
+                    stdout=slave_fd,
+                    stderr=slave_fd,
+                    close_fds=True,
+                    preexec_fn=preexec,
+                )
+            except OSError as exc:
+                os.close(master_fd)
+                os.close(slave_fd)
+                self._audit("request.denied", code="exec_failed", uid=request["uid"],
+                            nonce=request["nonce"], argv=request["argv"],
+                            credential_id=entry["id"], message=str(exc))
+                try:
+                    conn.send({"type": "error", "code": "exec_failed", "message": str(exc)})
+                except ConnectionClosed:
+                    pass
+                conn.close()
+                return
+        except BaseException:
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+            try:
+                os.close(slave_fd)
+            except OSError:
+                pass
+            raise
+        os.close(slave_fd)
+
+        session_id = child.pid
+        self._audit("exec.allowed", credential_id=entry["id"], label=entry["label"],
+                    role=entry["role"], uid=request["uid"], argv=request["argv"],
+                    cwd=request["cwd"], env=request["env"], tty=True,
+                    nonce=request["nonce"], pid=child.pid)
+        try:
+            conn.send({"type": "started", "pid": child.pid, "tty": True})
+        except ConnectionClosed:
+            self._abort_child(child, session_id)
+            self._audit("exec.aborted", pid=child.pid, argv=request["argv"],
+                        reason="client_disconnected")
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+            conn.close()
+            return
+
+        os.set_blocking(master_fd, False)
+        selector = selectors.DefaultSelector()
+        selector.register(conn.sock, selectors.EVENT_READ, "client")
+        selector.register(master_fd, selectors.EVENT_READ, "master")
+        pending = bytearray()
+        client_gone = False
+        master_eof = False
+        status = None
+        post_exit_deadline = None
+
+        def master_writable(register):
+            if register:
+                selector.modify(master_fd, selectors.EVENT_READ | selectors.EVENT_WRITE, "master")
+            else:
+                selector.modify(master_fd, selectors.EVENT_READ, "master")
+
+        try:
+            while True:
+                if status is None:
+                    polled = child.poll()
+                    if polled is not None:
+                        status = polled
+                        self._terminate_session(session_id, self.config.cleanup_grace)
+                        post_exit_deadline = time.monotonic() + 0.5
+                if status is not None and master_eof:
+                    break
+                if post_exit_deadline is not None and time.monotonic() >= post_exit_deadline:
+                    break
+                timeout = 0.1
+                if post_exit_deadline is not None:
+                    timeout = max(0.0, min(timeout, post_exit_deadline - time.monotonic()))
+                events = selector.select(timeout)
+                for key, mask in events:
+                    if key.data == "client":
+                        try:
+                            conn.recv_available()
+                        except (ConnectionClosed, LineError):
+                            client_gone = True
+                            break
+                        while True:
+                            try:
+                                message = conn.pop()
+                            except LineError:
+                                client_gone = True
+                                break
+                            if message is None:
+                                break
+                            kind = message.get("type")
+                            if kind == "input":
+                                try:
+                                    data = protocol.b64u_decode(
+                                        message.get("data"), max_bytes=protocol.MAX_OUTPUT_CHUNK)
+                                except protocol.ProtocolError:
+                                    client_gone = True
+                                    break
+                                if data:
+                                    pending.extend(data)
+                                    if not master_eof:
+                                        master_writable(True)
+                            elif kind == "winsize":
+                                size_rows = message.get("rows")
+                                size_cols = message.get("cols")
+                                if (isinstance(size_rows, int) and isinstance(size_cols, int)
+                                        and 1 <= size_rows <= 1000 and 1 <= size_cols <= 1000):
+                                    try:
+                                        fcntl.ioctl(master_fd, termios.TIOCSWINSZ,
+                                                    struct.pack("HHHH", size_rows, size_cols, 0, 0))
+                                    except OSError:
+                                        pass
+                            # eof and unknown messages are ignored in TTY mode
+                        if client_gone:
+                            break
+                    elif key.data == "master":
+                        if (mask & selectors.EVENT_WRITE) and pending and not master_eof:
+                            try:
+                                written = os.write(master_fd, bytes(pending[:65536]))
+                                if written > 0:
+                                    del pending[:written]
+                            except BlockingIOError:
+                                pass
+                            except OSError:
+                                pending.clear()
+                            if not pending and not master_eof:
+                                master_writable(False)
+                        if (mask & selectors.EVENT_READ) and not master_eof:
+                            try:
+                                data = os.read(master_fd, protocol.MAX_OUTPUT_CHUNK)
+                            except BlockingIOError:
+                                data = None
+                            except OSError:
+                                data = b""
+                            if data == b"":
+                                master_eof = True
+                                try:
+                                    selector.unregister(master_fd)
+                                except (KeyError, ValueError):
+                                    pass
+                            elif data:
+                                try:
+                                    conn.send({
+                                        "type": "output",
+                                        "stream": "tty",
+                                        "data": protocol.b64u_encode(data),
+                                    })
+                                except ConnectionClosed:
+                                    client_gone = True
+                                    break
+                if client_gone:
+                    break
+        finally:
+            try:
+                selector.close()
+            except Exception:
+                pass
+
+        def drain_pty():
+            if master_eof:
+                return
+            while True:
+                try:
+                    data = os.read(master_fd, protocol.MAX_OUTPUT_CHUNK)
+                except (BlockingIOError, OSError):
+                    return
+                if not data:
+                    return
+                try:
+                    conn.send({"type": "output", "stream": "tty",
+                               "data": protocol.b64u_encode(data)})
+                except ConnectionClosed:
+                    return
+
+        if client_gone:
+            self._abort_child(child, session_id)
+            self._audit("exec.aborted", pid=child.pid, argv=request["argv"],
+                        reason="client_disconnected")
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+            conn.close()
+            return
+
+        drain_pty()
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+        try:
+            child.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            self._terminate_session(session_id, self.config.cleanup_grace, force=True)
+            child.wait()
+        self._terminate_session(session_id, self.config.cleanup_grace)
+        returncode = child.returncode
+        if returncode < 0:
+            signum = -returncode
+            code = 128 + signum
+        else:
+            signum = None
+            code = returncode
+        exit_message = {"type": "exit", "code": code}
+        if signum is not None:
+            exit_message["signal"] = signum
+        self._audit("exec.exit", pid=child.pid, argv=request["argv"], code=code,
+                    **({"signal": signum} if signum is not None else {}))
+        try:
+            conn.send(exit_message)
+        except ConnectionClosed:
+            pass
+        conn.close()
 
     # -- process/session cleanup ------------------------------------------
 

@@ -315,9 +315,8 @@ def run_tty(conn, in_fd=0, out_fd=1, err_fd=2):
     sender = _Sender(conn)
     resize = [True]
     stdin_open = [True]
-    old_winch = signal.getsignal(signal.SIGWINCH)
-    old_term = signal.getsignal(signal.SIGTERM)
-    old_hup = signal.getsignal(signal.SIGHUP)
+    install_signals = threading.current_thread() is threading.main_thread()
+    old_winch = old_term = old_hup = None
 
     def on_winch(_signum, _frame):
         resize[0] = True
@@ -329,9 +328,13 @@ def run_tty(conn, in_fd=0, out_fd=1, err_fd=2):
         rows, cols = _terminal_size(out_fd)
         sender.put({"type": "winsize", "rows": rows, "cols": cols})
 
-    signal.signal(signal.SIGWINCH, on_winch)
-    signal.signal(signal.SIGTERM, on_terminate)
-    signal.signal(signal.SIGHUP, on_terminate)
+    if install_signals:
+        old_winch = signal.getsignal(signal.SIGWINCH)
+        old_term = signal.getsignal(signal.SIGTERM)
+        old_hup = signal.getsignal(signal.SIGHUP)
+        signal.signal(signal.SIGWINCH, on_winch)
+        signal.signal(signal.SIGTERM, on_terminate)
+        signal.signal(signal.SIGHUP, on_terminate)
     code = None
     try:
         while code is None:
@@ -379,9 +382,10 @@ def run_tty(conn, in_fd=0, out_fd=1, err_fd=2):
                     stdin_open[0] = False
                     sender.put({"type": "eof"})
     finally:
-        signal.signal(signal.SIGWINCH, old_winch)
-        signal.signal(signal.SIGTERM, old_term)
-        signal.signal(signal.SIGHUP, old_hup)
+        if install_signals:
+            signal.signal(signal.SIGWINCH, old_winch)
+            signal.signal(signal.SIGTERM, old_term)
+            signal.signal(signal.SIGHUP, old_hup)
         try:
             termios.tcsetattr(in_fd, termios.TCSADRAIN, previous)
         except (OSError, termios.error):
