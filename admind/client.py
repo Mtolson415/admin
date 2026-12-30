@@ -84,12 +84,14 @@ def load_authenticator():
             raise ClientError(f"cannot use ADMIND_FAKE_KEY: {exc}") from exc
     try:
         from .fido2_backend import Fido2Authenticator
+        return Fido2Authenticator()
     except ImportError as exc:
         raise ClientError(
             "the FIDO2 backend needs python3-fido2 on Fedora "
             f"(python3 -c 'import fido2'): {exc}"
         ) from exc
-    return Fido2Authenticator()
+    except Exception as exc:
+        raise ClientError(f"cannot use the FIDO2 backend: {exc}") from exc
 
 
 def verify_challenge(begin, message):
