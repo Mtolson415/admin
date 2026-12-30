@@ -12,6 +12,22 @@ class ProvisionError(RuntimeError):
     pass
 
 
+MANIFEST_VERSION = 1
+PHASE_IN_PROGRESS = "in-progress"
+PHASE_WIPING_OLD_SLOTS = "wiping-old-slots"
+PHASE_COMMITTED = "committed"
+PHASES = (PHASE_IN_PROGRESS, PHASE_WIPING_OLD_SLOTS, PHASE_COMMITTED)
+PHASE_TRANSITIONS = {
+    PHASE_IN_PROGRESS: frozenset({PHASE_WIPING_OLD_SLOTS, PHASE_COMMITTED}),
+    PHASE_WIPING_OLD_SLOTS: frozenset({PHASE_COMMITTED}),
+    PHASE_COMMITTED: frozenset(),
+}
+KNOWN_UNDO_KINDS = frozenset({
+    "file", "unlock_root", "chmod", "group_add", "unmask_debug_shell",
+    "sshd_reload", "stop_broker", "rmdir",
+})
+
+
 class Console:
     def print(self, text=""):
         print(text, flush=True)
@@ -32,8 +48,8 @@ class Transaction:
         self.user = user
         if manifest is None:
             self.manifest = {
-                "version": 1,
-                "phase": "in-progress",
+                "version": MANIFEST_VERSION,
+                "phase": PHASE_IN_PROGRESS,
                 "user": user,
                 "ops": [],
                 "luks_device": None,
@@ -41,12 +57,26 @@ class Transaction:
             }
             self._backup_index = 0
         else:
+            validate_manifest(manifest)
             self.manifest = manifest
             self._backup_index = sum(1 for op in manifest["ops"] if op.get("kind") == "file")
 
     def save(self):
+        validate_manifest(self.manifest)
         payload = json.dumps(self.manifest, sort_keys=True, indent=2).encode("utf-8") + b"\n"
         self.adapter.write_raw(self.state_dir / "manifest.json", payload, 0o600)
+
+    def set_phase(self, phase):
+        """Validate and persist a phase transition before the next risky step."""
+        current = self.manifest.get("phase")
+        if current not in PHASE_TRANSITIONS:
+            raise ProvisionError(f"unknown provisioning phase: {current!r}")
+        if phase not in PHASE_TRANSITIONS[current]:
+            raise ProvisionError(
+                f"invalid provisioning phase transition: {current!r} -> {phase!r}"
+            )
+        self.manifest["phase"] = phase
+        self.save()
 
     def _backup(self, path):
         data = self.adapter.read_raw(Path(path))
@@ -153,14 +183,94 @@ class Transaction:
         self.save()
 
 
+def validate_manifest(manifest):
+    if not isinstance(manifest, dict):
+        raise ProvisionError("invalid provisioning manifest: expected a JSON object")
+    if manifest.get("version") != MANIFEST_VERSION:
+        raise ProvisionError(
+            f"invalid provisioning manifest: unsupported version {manifest.get('version')!r}"
+        )
+    phase = manifest.get("phase")
+    if phase not in PHASES:
+        raise ProvisionError(f"invalid provisioning manifest: unknown phase {phase!r}")
+    user = manifest.get("user")
+    if not isinstance(user, str) or not user:
+        raise ProvisionError("invalid provisioning manifest: missing user")
+    ops = manifest.get("ops")
+    if not isinstance(ops, list):
+        raise ProvisionError("invalid provisioning manifest: ops must be a list")
+    for op in ops:
+        if not isinstance(op, dict) or not isinstance(op.get("kind"), str):
+            raise ProvisionError("invalid provisioning manifest: malformed operation record")
+    device = manifest.get("luks_device")
+    if device is not None and not isinstance(device, str):
+        raise ProvisionError("invalid provisioning manifest: luks_device must be a string or null")
+    slots = manifest.get("luks_slots")
+    if not isinstance(slots, list) or any(not isinstance(slot, str) or not slot for slot in slots):
+        raise ProvisionError("invalid provisioning manifest: luks_slots must be a list of slot ids")
+    if phase == PHASE_WIPING_OLD_SLOTS:
+        pending = manifest.get("luks_old_slots_pending")
+        if not isinstance(pending, list) or any(
+            not isinstance(slot, str) or not slot for slot in pending
+        ):
+            raise ProvisionError(
+                "invalid provisioning manifest: wiping-old-slots requires luks_old_slots_pending"
+            )
+        if not device or not slots:
+            raise ProvisionError(
+                "invalid provisioning manifest: wiping-old-slots requires recorded new LUKS slots"
+            )
+    return manifest
+
+
 def _load_manifest(adapter, state_dir):
     raw = adapter.read_raw(Path(state_dir) / "manifest.json")
     if raw is None:
         raise ProvisionError(f"no provisioning manifest in {state_dir}")
     try:
-        return json.loads(raw.decode("utf-8"))
+        manifest = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ProvisionError(f"cannot read provisioning manifest: {exc}") from exc
+    return validate_manifest(manifest)
+
+
+def _validate_rollback_inputs(adapter, state_dir, manifest, *, check_unlock_path=True):
+    """Reject ambiguous state before any destructive rollback operation runs."""
+    state_dir = Path(state_dir)
+    for op in manifest.get("ops", []):
+        kind = op.get("kind")
+        if kind not in KNOWN_UNDO_KINDS:
+            raise ProvisionError(
+                f"cannot roll back unknown operation kind {kind!r}; state kept in {state_dir}"
+            )
+        if kind == "file":
+            if not isinstance(op.get("path"), str) or not op["path"]:
+                raise ProvisionError("invalid provisioning manifest: file operation missing path")
+            if not isinstance(op.get("existed"), bool):
+                raise ProvisionError("invalid provisioning manifest: file operation missing existed")
+            if op["existed"]:
+                backup = op.get("backup")
+                if not isinstance(backup, str) or not backup:
+                    raise ProvisionError("invalid provisioning manifest: file backup missing")
+                if adapter.read_raw(state_dir / "backups" / backup) is None:
+                    raise ProvisionError(
+                        f"rollback backup is missing: {backup}; state kept in {state_dir}"
+                    )
+    device = manifest.get("luks_device")
+    added = {str(slot) for slot in manifest.get("luks_slots", [])}
+    if check_unlock_path and device and added:
+        try:
+            current = {str(slot) for slot in adapter.luks_slots(device)}
+        except Exception as exc:
+            raise ProvisionError(
+                f"cannot verify LUKS unlock path during rollback: {exc}; state kept in {state_dir}"
+            ) from exc
+        preserved = current - added
+        if not preserved:
+            raise ProvisionError(
+                "refusing rollback: no pre-existing LUKS keyslot remains to preserve "
+                f"unlock access on {device}; inspect state in {state_dir}"
+            )
 
 
 def _undo_manifest(adapter, state_dir, manifest, *, wipe_luks):
@@ -201,20 +311,36 @@ def _undo_manifest(adapter, state_dir, manifest, *, wipe_luks):
 
 
 def rollback(adapter, state_dir):
-    """Undo a provisioning transaction from its on-disk manifest."""
+    """Undo a reversible provisioning transaction from its on-disk manifest."""
     state_dir = Path(state_dir)
     manifest = _load_manifest(adapter, state_dir)
-    if manifest.get("phase") == "committed":
+    phase = manifest.get("phase")
+    if phase == PHASE_COMMITTED:
         raise ProvisionError(
             "refusing to roll back a committed provisioning; the new keyslots are the only way to unlock the disk"
         )
+    if phase == PHASE_WIPING_OLD_SLOTS:
+        raise ProvisionError(
+            "refusing to roll back an irreversible provisioning phase ('wiping-old-slots'); "
+            f"the manifest still records pre-existing slots pending removal; state kept in {state_dir}"
+        )
+    if phase != PHASE_IN_PROGRESS:
+        raise ProvisionError(
+            f"refusing to roll back unrecognized provisioning phase {phase!r}; state kept in {state_dir}"
+        )
+    _validate_rollback_inputs(adapter, state_dir, manifest)
     errors = _undo_manifest(adapter, state_dir, manifest, wipe_luks=True)
     if errors:
         raise ProvisionError(
             "rollback incomplete; state kept in "
             + str(state_dir) + ": " + "; ".join(errors)
         )
-    adapter.remove_tree(state_dir)
+    try:
+        adapter.remove_tree(state_dir)
+    except Exception as exc:
+        raise ProvisionError(
+            f"rollback completed but state could not be removed from {state_dir}: {exc}"
+        ) from exc
 
 
 def uninstall(adapter):
@@ -226,10 +352,11 @@ def uninstall(adapter):
     """
     state_dir = adapter.state_dir()
     manifest = _load_manifest(adapter, state_dir)
-    if manifest.get("phase") != "committed":
+    if manifest.get("phase") != PHASE_COMMITTED:
         raise ProvisionError(
             "uninstall requires a committed provisioning state; use restore for an incomplete transaction"
         )
+    _validate_rollback_inputs(adapter, state_dir, manifest, check_unlock_path=False)
     errors = _undo_manifest(adapter, state_dir, manifest, wipe_luks=False)
     if errors:
         raise ProvisionError(
@@ -426,6 +553,8 @@ class Provisioner:
                 )
                 if answer.strip() != "WIPE":
                     raise ProvisionError("provisioning aborted: pre-existing LUKS keyslots were not removed")
+                txn.manifest["luks_old_slots_pending"] = list(old_slots)
+                txn.set_phase(PHASE_WIPING_OLD_SLOTS)
                 irreversible = True
                 for slot in old_slots:
                     a.luks_wipe_slot(device, slot, unlock_key=unlock_key)
@@ -435,12 +564,11 @@ class Provisioner:
                         "old LUKS keyslots could not all be removed: " + ", ".join(sorted(remaining))
                     )
 
-            txn.manifest["phase"] = "committed"
             txn.manifest["luks_old_slots_wiped"] = old_slots
             txn.manifest["keys"] = [entry["id"] for entry in enrolled_entries]
             txn.manifest["enrollments"] = enrollments
             txn.manifest["recovery_slots"] = recovery_slots
-            txn.save()
+            txn.set_phase(PHASE_COMMITTED)
             return {
                 "user": user_info,
                 "device": device,
@@ -450,9 +578,10 @@ class Provisioner:
                 "state_dir": str(state_dir),
             }
         except BaseException as exc:
-            if irreversible:
+            phase = txn.manifest.get("phase")
+            if irreversible or phase != PHASE_IN_PROGRESS:
                 raise ProvisionError(
-                    f"provisioning failed while removing old LUKS keyslots: {exc}; "
+                    f"provisioning failed while removing old LUKS keyslots ({phase}): {exc}; "
                     f"no rollback was attempted; state kept in {state_dir}"
                 ) from exc
             try:
