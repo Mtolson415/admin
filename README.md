@@ -73,15 +73,27 @@ See [docs/protocol.md](docs/protocol.md) for the signed structure and messages.
 
 ## Provisioning (disposable Fedora VM first)
 
+> [!WARNING]
+> Do not provision a daily workstation until the hardware checklist in
+> [SECURITY.md](SECURITY.md) passes on your machine. Use a disposable Fedora VM with
+> USB passthrough and snapshots.
+
 Requirements: Fedora, Python 3.10 or newer, UEFI Secure Boot enabled, LUKS2 root with
 encrypted swap, one or more FIDO2 keys with **no PIN set**, a regular unprivileged user,
-`python3-fido2` installed, and GRUB2 at `/boot/grub2`. Run from a trusted root console
-in a checkout:
+`python3-fido2` installed, and GRUB2 at `/boot/grub2`. Install the `admind` package
+built from `packaging/admind.spec`; no source checkout is needed on the target machine.
+Use the installed entry point from a trusted root console:
 
 ```sh
-python3 -I -m admind.provision plan  --user alice --keys 2
-python3 -I -m admind.provision apply --user alice --keys 2
+/usr/libexec/admind-provision plan  --user alice --keys 2
+/usr/libexec/admind-provision apply --user alice --keys 2
 ```
+
+`plan` only reads the machine and prints the steps; it changes nothing. Do not use
+`python3 -I -m admind.provision` as the quick-start command: isolated mode (`-I`)
+ignores the working directory, `PYTHONPATH`, and per-user site directories, so it
+cannot assume an uninstalled checkout is importable. The installed wrapper adds
+`/usr/lib/admind` to `sys.path` itself and is the tested entry point.
 
 `apply` is transactional: it installs the broker, enrolls each key into the broker
 registry and a LUKS keyslot, generates and tests a recovery key, self-tests every key
@@ -90,15 +102,14 @@ GRUB password, and verifies the result. Any failure before the final irreversibl
 rolls back files, units, group memberships, setuid bits, and the new LUKS keyslots:
 
 ```sh
-python3 -I -m admind.provision restore      # roll back an incomplete transaction
-python3 -I -m admind.provision upgrade      # reinstall files/units, keep keys and registry
-python3 -I -m admind.provision uninstall    # remove admind, restore original admin paths
+/usr/libexec/admind-provision restore      # roll back an incomplete transaction
+/usr/libexec/admind-provision upgrade      # reinstall files/units, keep keys and registry
+/usr/libexec/admind-provision uninstall    # remove admind, restore original admin paths
 ```
 
 `uninstall` deliberately keeps the FIDO2/recovery LUKS keyslots; old keyslots wiped at
-provisioning time are not restored. An installed wrapper is also written to
-`/usr/libexec/admind-provision`; `packaging/admind.spec` builds an RPM of the code and
-wrappers. See [CHANGELOG.md](CHANGELOG.md).
+provisioning time are not restored. `packaging/admind.spec` builds an RPM of the code
+and wrappers. See [CHANGELOG.md](CHANGELOG.md).
 
 Continue with the manual hardware checklist and the full [runbook](docs/runbook.md):
 firmware password, locked boot order, recovery-key boot test, and key custody. The
