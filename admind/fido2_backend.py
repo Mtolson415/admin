@@ -147,14 +147,18 @@ class Fido2Authenticator:
                 "type": "admind.enroll",
                 "v": protocol.VERSION,
             })
-            attestation = ctap.make_credential(
-                hashlib.sha256(client_data).digest(),
-                {"id": protocol.RP_ID, "name": "admind"},
-                {"id": b"admind-admin", "name": "admin", "displayName": str(label)},
-                [{"type": "public-key", "alg": -7}],
-                exclude_list=exclude or None,
-                options={"rk": True, "uv": False},
-            )
+            error_class = self._error_class()
+            try:
+                attestation = ctap.make_credential(
+                    hashlib.sha256(client_data).digest(),
+                    {"id": protocol.RP_ID, "name": "admind"},
+                    {"id": b"admind-admin", "name": "admin", "displayName": str(label)},
+                    [{"type": "public-key", "alg": -7}],
+                    exclude_list=exclude or None,
+                    options={"rk": True, "uv": False},
+                )
+            except error_class as exc:
+                raise Fido2Error(f"security key refused enrollment: {exc}") from exc
             return attestation_to_credential(attestation)
         finally:
             self._close(device)

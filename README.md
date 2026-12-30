@@ -68,7 +68,8 @@ See [docs/protocol.md](docs/protocol.md) for the signed structure and messages.
 | `admind/recover.py` | Offline recovery-medium key management. |
 | `admind/provision/` | Fedora provisioner (`plan`/`apply`/`restore`) and rollback transaction. |
 | `admind/doctor.py` | Read-only drift verification. |
-| `tests/` | Dependency-free unit/integration suite (CI runs it on push and PR). |
+| `tests/` | Dependency-free unit/integration suite (CI also installs `fido2` and runs the virtual-key integration tests). |
+| `tools/virtual_fido.py` | Test-only virtual CTAP2/FIDO2 key (uhid backend plus in-process framing) for real `python-fido2`/`systemd-cryptenroll` checks in a VM. |
 
 ## Provisioning (disposable Fedora VM first)
 
@@ -146,8 +147,14 @@ root, and a simulated Fedora command layer; it needs no root and no hardware. It
 canonical signing, broker denial paths, connection/rate limits, protocol fuzzing,
 concurrency, PTY sessions, provisioning/upgrade/uninstall/rollback, offline doctor,
 SELinux drift, recovery cleanup, and CLI entry points. GitHub Actions runs the same
-command on every push and pull request. The real FIDO2 backend uses `python3-fido2`
-lazily. Hardware validation is a separate gate, assisted by
+command on every push and pull request and installs `fido2` so the virtual-key tests
+drive the real `python-fido2` backend.
+
+For a stronger integration tier, `tools/virtual_fido.py` is a virtual CTAP2/FIDO2 key
+(CTAPHID framing, CBOR, discoverable credentials, `uhid` backend) that real
+`python-fido2`, `libfido2`, and `systemd-cryptenroll` see as a touch-only security key
+inside a Fedora VM. See [docs/virtual-key-testing.md](docs/virtual-key-testing.md).
+Physical-key hardware validation remains a separate gate, assisted by
 `scripts/hardware-smoke.py`.
 
 ---

@@ -68,7 +68,7 @@ if __name__ == "__main__":
 EOF
 chmod 0755 %{buildroot}/usr/local/bin/admin
 install -m 0644 README.md SECURITY.md CHANGELOG.md LICENSE %{buildroot}%{_docdir}/admind/
-install -m 0644 docs/design.md docs/protocol.md docs/runbook.md %{buildroot}%{_docdir}/admind/docs/
+install -m 0644 docs/design.md docs/protocol.md docs/runbook.md docs/virtual-key-testing.md %{buildroot}%{_docdir}/admind/docs/
 
 %files
 /usr/lib/admind

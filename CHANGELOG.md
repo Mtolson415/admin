@@ -24,6 +24,11 @@ The `SecImp` rewrite replaces the 0.1.0 launcher/`setup.py` account model.
 - Broker PTY launch through a helper process instead of `preexec_fn`.
 - Packaging spec (`packaging/admind.spec`), changelog, and interactive hardware
   release-gate helper (`scripts/hardware-smoke.py`).
+- Virtual CTAP2/FIDO2 key (`tools/virtual_fido.py`) with CTAPHID framing, minimal
+  CBOR, discoverable ES256 credentials, touch approve/deny/timeout, credential
+  persistence, and a `/dev/uhid` backend; optional integration tests drive the real
+  `python-fido2` backend against it (CI installs `fido2`), plus a VM/uhid runbook
+  (`docs/virtual-key-testing.md`).
 
 ### Changed
 
@@ -44,6 +49,7 @@ The `SecImp` rewrite replaces the 0.1.0 launcher/`setup.py` account model.
 ### Not yet done
 
 - Hardware release gates (`SECURITY.md`) must pass on physical keys and enforcing
-  Fedora Secure Boot before tagging 0.2.0.
-- Own Secure Boot keys/signed UKI, dm-verity/IMA measurement, and off-host audit
-  shipping are future hardening.
+  Fedora Secure Boot before tagging 0.2.0; virtual-key uhid/VM/LUKS runs and
+  USB-level boot-unlock emulation still need a real Fedora VM lab.
+- Own Secure Boot keys/signed UKI, dm-verity/IMA measurement, per-invocation cgroup
+  scopes, and off-host audit shipping are future hardening.

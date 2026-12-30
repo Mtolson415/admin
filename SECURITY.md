@@ -110,10 +110,13 @@ the service. This file states what that does and does not protect against.
   same key during provisioning are recorded together in the transaction manifest. A
   manually enrolled replacement key must be tracked by the operator until its slot is
   verified and old slots are wiped.
-- **Hardware validation is pending.** `python3-fido2` is an external Fedora package and
-  the real CTAP2 backend, boot unlock, SELinux-enforcing labels, and recovery flows
-  have only been exercised through injected test doubles in CI. Provisioning preflight
-  now checks required tools and the `python3-fido2` import before changing anything.
+- **Hardware validation is pending.** The CTAP2 wire path is exercised through the
+  virtual key in `tools/virtual_fido.py` and real `python-fido2` in CI, but the
+  `/dev/uhid` backend, `systemd-cryptenroll` loopback runs, boot unlock, SELinux-enforcing
+  labels, and recovery flows still require a Fedora VM lab and physical-key gates.
+  The virtual key's `--touch approve` mode auto-approves, so deny/timeout/unplug runs
+  and the physical sensor checks remain mandatory. Provisioning preflight checks
+  required tools and the `python3-fido2` import before changing anything.
 - **Boot integrity beyond vendor Secure Boot + GRUB password** is not built: own Secure
   Boot keys/signed UKI, dm-verity/IMA, and off-host audit shipping remain future
   hardening, not current blockers.
