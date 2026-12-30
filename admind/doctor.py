@@ -6,6 +6,7 @@ import os
 import stat
 import sys
 
+from . import lifecycle
 from .provision.base import ProvisionError
 from .provision.fedora import FedoraAdapter
 
@@ -176,6 +177,10 @@ class Doctor:
             warnings.append("audit log does not exist yet (no approved command has run)")
 
         # LUKS: FIDO2 + recovery only, no TPM or passphrase bypass.
+        observed_device = None
+        observed_slots = None
+        observed_tokens = None
+        luks_error = None
         try:
             if self.offline:
                 if not self.device:
@@ -187,8 +192,11 @@ class Doctor:
                 device = a.luks_device()
             if device is None:
                 raise ProvisionError("no LUKS device to inspect")
+            observed_device = device
             slots = {str(s) for s in a.luks_slots(device)}
             tokens = a.luks_tokens(device)
+            observed_slots = sorted(slots)
+            observed_tokens = list(tokens)
             token_types = [t.get("type") for t in tokens]
             if "systemd-fido2" not in token_types:
                 issues.append("no systemd-fido2 LUKS token is enrolled")
@@ -204,8 +212,44 @@ class Doctor:
             if not slots:
                 issues.append("LUKS has no keyslots")
         except ProvisionError as exc:
+            luks_error = str(exc)
             if str(exc) != "no LUKS device to inspect":
                 issues.append(str(exc))
+
+        # Lifecycle inventory reconciliation is read-only and redacts identifiers.
+        manifest_path = a.system_path("/var/lib/admind/provision/manifest.json")
+        manifest = None
+        raw_manifest = a.read_raw(manifest_path)
+        if raw_manifest is None:
+            issues.append(
+                "provisioning manifest is missing; lifecycle pairing evidence is unavailable"
+            )
+        else:
+            try:
+                manifest = json.loads(raw_manifest.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                issues.append(
+                    "provisioning manifest is unreadable; lifecycle pairing evidence is unavailable"
+                )
+        inventory_report = None
+        try:
+            inventory_report = lifecycle.reconcile_inventory(
+                registry,
+                device=observed_device,
+                slots=observed_slots,
+                tokens=observed_tokens,
+                manifest=manifest,
+                luks_error=luks_error,
+            )
+        except Exception as exc:
+            issues.append(f"inventory drift: lifecycle reconciliation failed ({type(exc).__name__})")
+        else:
+            for finding in inventory_report["findings"]:
+                text = self._inventory_message(finding)
+                if finding.get("severity") == "issue":
+                    issues.append("inventory drift: " + text)
+                else:
+                    warnings.append("inventory warning: " + text)
 
         # Live service checks.
         if not self.offline:
@@ -221,8 +265,49 @@ class Doctor:
                     issues.append(f"broker socket mode {mode:o} is too broad")
                 if os.geteuid() == 0 and request_uid is not None and st.st_uid != request_uid:
                     issues.append("broker socket is not owned by the configured requester")
-        return {"ok": not issues, "issues": issues, "warnings": warnings,
-                "device": config.get("host_id"), "user": user_name}
+        result = {
+            "ok": not issues,
+            "issues": issues,
+            "warnings": warnings,
+            "device": config.get("host_id"),
+            "user": user_name,
+        }
+        if inventory_report is not None:
+            result["inventory"] = lifecycle.redact_inventory({
+                "version": inventory_report["version"],
+                "records": inventory_report["records"],
+            })
+            result["inventory_findings"] = [
+                {
+                    "code": finding.get("code"),
+                    "severity": finding.get("severity"),
+                    "record_id": finding.get("record_id"),
+                }
+                for finding in inventory_report["findings"]
+            ]
+        return result
+
+    @staticmethod
+    def _inventory_message(finding):
+        """Format an actionable finding without raw broker/device identifiers."""
+        code = finding.get("code") or "unknown"
+        record_id = finding.get("record_id")
+        subject = f"record {record_id}" if record_id else "inventory"
+        messages = {
+            "inventory_unreadable": "lifecycle inventory is unreadable; repair the inventory state before reconciling",
+            "registry_unavailable": "lifecycle registry is unavailable; broker records could not be verified",
+            "luks_unavailable": "LUKS metadata is unavailable; disk records could not be verified",
+            "missing_inventory_record": "missing inventory record: broker credential has no lifecycle record",
+            "stale_broker_record": "stale broker record: recorded credential is missing from the registry",
+            "stale_disk_record": "stale disk record: recorded LUKS slot is missing",
+            "stale_disk_slot": "stale manifest mapping: recorded LUKS slot is missing",
+            "incomplete_record": "incomplete enrollment: disk evidence is missing",
+            "disk_only_slot": "disk-only record: LUKS slot has no paired broker credential",
+            "disk_access_still_present": "revoked broker record still has LUKS disk access; wipe the slot separately",
+            "missing_registry_record": "missing registry record: manifest maps a credential absent from the registry",
+        }
+        detail = messages.get(code, "lifecycle inventory drift detected")
+        return f"{code} ({subject}): {detail}"
 
 
 def build_parser():
