@@ -7,6 +7,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 from pathlib import Path
 
 from .. import __version__
@@ -615,21 +616,41 @@ class FedoraAdapter:
         tokens = data.get("tokens") or {}
         return [dict(value) for value in tokens.values() if isinstance(value, dict)]
 
-    def luks_enroll_fido2(self, device, label=""):
-        self.run([
-            "systemd-cryptenroll",
+    def _run_cryptenroll(self, options, device, unlock_key=None, timeout=120):
+        args = ["systemd-cryptenroll"]
+        temp_path = None
+        if unlock_key is not None:
+            fd, temp_path = tempfile.mkstemp(prefix="admind-unlock-")
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, bytes(unlock_key))
+            finally:
+                os.close(fd)
+            args.append(f"--unlock-key-file={temp_path}")
+        args.extend(options)
+        args.append(device)
+        try:
+            return self.run(args, timeout=timeout)
+        finally:
+            if temp_path is not None:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+
+    def luks_enroll_fido2(self, device, label="", unlock_key=None):
+        self._run_cryptenroll([
             "--fido2-device=auto",
             "--fido2-with-user-presence=yes",
             "--fido2-with-user-verification=no",
-            device,
-        ], timeout=120)
+        ], device, unlock_key=unlock_key)
 
-    def luks_enroll_recovery(self, device):
-        proc = self.run(["systemd-cryptenroll", "--recovery-key", device], timeout=120)
+    def luks_enroll_recovery(self, device, unlock_key=None):
+        proc = self._run_cryptenroll(["--recovery-key"], device, unlock_key=unlock_key)
         return parse_recovery_key(proc.stdout)
 
-    def luks_wipe_slot(self, device, slot):
-        self.run(["systemd-cryptenroll", f"--wipe-slot={slot}", device], timeout=60)
+    def luks_wipe_slot(self, device, slot, unlock_key=None):
+        self._run_cryptenroll([f"--wipe-slot={slot}"], device, unlock_key=unlock_key, timeout=60)
 
     def verify_recovery_key(self, device, key):
         self.run(

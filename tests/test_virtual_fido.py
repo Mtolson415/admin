@@ -1,4 +1,6 @@
 import hashlib
+import hmac
+import importlib.util
 import os
 import stat
 import struct
@@ -40,7 +42,7 @@ def parse_attestation(auth_data):
     assert auth_data[37:53] == bytes.fromhex("ad01ad01ad01ad01ad01ad01ad01ad01")
     cred_len = struct.unpack_from(">H", auth_data, 53)[0]
     credential_id = auth_data[55:55 + cred_len]
-    cose = vf.cbor_decode(auth_data[55 + cred_len:])
+    cose, _ = vf._cbor_read(auth_data, 55 + cred_len)
     return credential_id, cose
 
 
@@ -122,6 +124,7 @@ class HidTests(unittest.TestCase):
         key = vf.VirtualKey()
         info = key.call_cbor(CMD_INFO, {})
         self.assertIn("FIDO_2_0", info[1])
+        self.assertIn("hmac-secret", info[2])
         self.assertEqual(len(info[3]), 16)
         self.assertTrue(info[4]["rk"])
         self.assertTrue(info[4]["up"])
@@ -159,6 +162,8 @@ class CredentialTests(unittest.TestCase):
         client_data_hash = hashlib.sha256(b"approve").digest()
         response = self.assertion(key, credential_id, client_data_hash)
         self.assertEqual(response[1]["id"], credential_id)
+        self.assertEqual(response[4]["id"], b"admind-admin")
+        self.assertEqual(response[4]["name"], "admin")
         auth_data = response[2]
         self.assertEqual(auth_data[:32], hashlib.sha256(RP_ID.encode()).digest())
         self.assertEqual(auth_data[32] & 0x01, 0x01)
@@ -222,6 +227,109 @@ class CredentialTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, vf.CTAP2_ERR_NO_CREDENTIALS)
         self.assertEqual(empty.authenticator.credentials, [])
 
+    def test_hmac_secret_extension(self):
+        import hmac
+        key = self.key
+        params = make_cred_params(self.client_data_hash, options={"rk": True, "uv": False})
+        params[6] = {"hmac-secret": True}
+        attestation = key.call_cbor(CMD_MAKE, params)
+        auth_data = attestation[2]
+        self.assertEqual(auth_data[32] & 0x80, 0x80)
+        credential_id, cose = parse_attestation(auth_data)
+        # authData carries the credential public key CBOR, then extension output.
+        _, offset = vf._cbor_read(auth_data, 55 + len(credential_id))
+        self.assertEqual(vf.cbor_decode(auth_data[offset:]), {"hmac-secret": True})
+        secret = key.authenticator.credentials[-1]["hmac_secret"]
+        self.assertEqual(len(secret), 32)
+
+        salt1 = b"\x01" * 32
+        salt2 = b"\x02" * 32
+        cdh = hashlib.sha256(b"approve").digest()
+        response = key.call_cbor(CMD_ASSERT, {
+            1: RP_ID, 2: cdh, 3: [{"id": credential_id, "type": "public-key"}],
+            4: {"hmac-secret": {1: salt1, 2: salt2}}, 5: {"uv": False},
+        })
+        self.assertEqual(response[2][32] & 0x80, 0x80)
+        extension = vf.cbor_decode(response[2][37:])
+        expected = (
+            hmac.new(secret, salt1, hashlib.sha256).digest()
+            + hmac.new(secret, salt2, hashlib.sha256).digest()
+        )
+        self.assertEqual(extension, {"hmac-secret": expected})
+        point = point_from_cose(cose)
+        self.assertTrue(ecdsa.verify_sha256(point, response[2] + cdh, response[3]))
+        # One salt produces 32 bytes; a credential without hmac-secret refuses.
+        single = key.call_cbor(CMD_ASSERT, {
+            1: RP_ID, 2: cdh, 4: {"hmac-secret": {"salt1": salt1}}, 5: {"uv": False},
+        })
+        self.assertEqual(len(vf.cbor_decode(single[2][37:])["hmac-secret"]), 32)
+        plain_key, plain_id, _ = self.enroll(key=vf.VirtualKey())
+        with self.assertRaises(vf.Ctap2Error) as ctx:
+            plain_key.call_cbor(CMD_ASSERT, {
+                1: RP_ID, 2: cdh, 4: {"hmac-secret": {1: salt1}}, 5: {"uv": False},
+            })
+        self.assertEqual(ctx.exception.code, vf.CTAP2_ERR_UNSUPPORTED_OPTION)
+
+    @unittest.skipUnless(importlib.util.find_spec("cryptography"), "cryptography is not installed")
+    def test_encrypted_hmac_secret_with_key_agreement(self):
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        def aes_cbc(key, data, encrypt):
+            cipher = Cipher(algorithms.AES(key), modes.CBC(b"\x00" * 16))
+            ctx = cipher.encryptor() if encrypt else cipher.decryptor()
+            return ctx.update(data) + ctx.finalize()
+
+        key = self.key
+        params = make_cred_params(self.client_data_hash, options={"rk": True, "uv": False})
+        params[6] = {"hmac-secret": True}
+        attestation = key.call_cbor(CMD_MAKE, params)
+        credential_id, _cose = parse_attestation(attestation[2])
+        info = key.call_cbor(CMD_INFO, {})
+        self.assertEqual(info[6], [1])
+        # CTAP PIN protocol 1 key agreement, as libfido2 does for hmac-secret.
+        agreement = key.call_cbor(0x06, {1: 1, 2: 2})
+        auth_point = point_from_cose(agreement[1])
+        platform_d = 0x1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF
+        platform_point = ecdsa.public_from_private(platform_d)
+        platform_cose = {
+            1: 2, 3: -25, -1: 1,
+            -2: ecdsa.encode_coordinate(platform_point[0]),
+            -3: ecdsa.encode_coordinate(platform_point[1]),
+        }
+        raw_shared = ecdsa._mul(platform_d, auth_point)[0]
+        shared = hashlib.sha256(ecdsa.encode_coordinate(raw_shared)).digest()
+        salt = b"\x03" * 32
+        encrypted_salt = aes_cbc(shared, salt, True)
+        auth_param = hmac.new(shared, encrypted_salt, hashlib.sha256).digest()[:16]
+        cdh = hashlib.sha256(b"approve").digest()
+        request = {
+            1: RP_ID, 2: cdh, 3: [{"id": credential_id, "type": "public-key"}],
+            4: {"hmac-secret": {1: platform_cose, 2: encrypted_salt, 3: auth_param}},
+            5: {"uv": False},
+        }
+        response = key.call_cbor(CMD_ASSERT, request)
+        encrypted_output = vf.cbor_decode(response[2][37:])["hmac-secret"]
+        secret = key.authenticator.credentials[-1]["hmac_secret"]
+        self.assertEqual(aes_cbc(shared, encrypted_output, False),
+                         hmac.new(secret, salt, hashlib.sha256).digest())
+        self.assertTrue(ecdsa.verify_sha256(point_from_cose(_cose), response[2] + cdh, response[3]))
+        # Wrong pinUvAuthParam must be refused with PIN_AUTH_INVALID.
+        bad = {
+            **request,
+            4: {"hmac-secret": {1: platform_cose, 2: encrypted_salt, 3: b"\x00" * 16}},
+        }
+        with self.assertRaises(vf.Ctap2Error) as ctx:
+            key.call_cbor(CMD_ASSERT, bad)
+        self.assertEqual(ctx.exception.code, vf.CTAP2_ERR_PIN_AUTH_INVALID)
+        # getPINRetries reports 8; setting a PIN is refused (touch-only device).
+        self.assertEqual(key.call_cbor(0x06, {1: 1, 2: 1}), {3: 8})
+        # A platform key that is not a curve point must be refused.
+        with self.assertRaises(vf.Ctap2Error) as ctx:
+            key.call_cbor(CMD_ASSERT, {**request, 4: {"hmac-secret": {
+                1: {**platform_cose, -2: b"\x00" * 32}, 2: encrypted_salt, 3: auth_param,
+            }}})
+        self.assertEqual(ctx.exception.code, vf.CTAP2_ERR_INVALID_PARAMETER)
+
     def test_unsupported_algorithm_and_uv(self):
         params = make_cred_params(self.client_data_hash, options={"uv": False})
         params[4] = [{"alg": -257, "type": "public-key"}]
@@ -235,8 +343,14 @@ class CredentialTests(unittest.TestCase):
 
     def test_unsupported_cbor_command_and_bad_params(self):
         with self.assertRaises(vf.Ctap2Error) as ctx:
-            self.key.call_cbor(0x06, {})  # clientPIN
+            self.key.call_cbor(0x09, {})  # largeBlobs is not implemented
         self.assertEqual(ctx.exception.code, vf.CTAP2_ERR_INVALID_COMMAND)
+        with self.assertRaises(vf.Ctap2Error) as ctx:
+            self.key.call_cbor(vf.CTAP2_CMD_CLIENT_PIN, {1: 2, 2: 2})
+        self.assertEqual(ctx.exception.code, vf.CTAP2_ERR_UNSUPPORTED_OPTION)
+        with self.assertRaises(vf.Ctap2Error) as ctx:
+            self.key.call_cbor(vf.CTAP2_CMD_CLIENT_PIN, {1: 1, 2: 3, 5: b"1234"})
+        self.assertEqual(ctx.exception.code, vf.CTAP2_ERR_PIN_NOT_SET)
         with self.assertRaises(vf.Ctap2Error) as ctx:
             self.key.call_cbor(CMD_MAKE, {1: b"missing"})
         self.assertEqual(ctx.exception.code, vf.CTAP2_ERR_INVALID_PARAMETER)

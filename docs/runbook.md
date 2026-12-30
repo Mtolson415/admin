@@ -35,7 +35,9 @@ groups, setuid files, and old LUKS keyslots that would be wiped.
 python3 -I -m admind.provision apply --user alice --keys 2
 ```
 
-`apply` asks you to type `APPLY`, then:
+`apply` asks you to type `APPLY`, then for the **existing LUKS passphrase** (required
+so systemd-cryptenroll can modify keyslots, passed via a root-only temporary
+`--unlock-key-file` and removed immediately), then:
 
 1. Installs `admind` under `/usr/lib/admind`, wrappers in `/usr/local/bin/admin` and
    `/usr/libexec/admind-*`, the `admind.service` unit, and `/etc/admind/config.json`
@@ -137,9 +139,11 @@ existing key authorizes each change. Both wait for a key-swap prompt after appro
    admin /usr/libexec/admind-luks enroll
    ```
 
-2. Touch the working key to approve the command. At the prompt, disconnect the working
-   key, connect **only** the new key, press Enter, and touch the new key. Its LUKS
-   keyslot is added; note the slot number printed.
+2. At the password prompt, enter the existing LUKS passphrase (or pass
+   `--unlock-key-file PATH` to `admind-luks`). Touch the working key to approve the
+   command. At the prompt, disconnect the working key, connect **only** the new key,
+   press Enter, and touch the new key. Its LUKS keyslot is added; note the slot number
+   printed.
 
 3. Connect the working key again and run:
 
@@ -220,7 +224,10 @@ not needed from the medium.
    ```
 
    This creates a broker credential in the installed registry and a touch-only LUKS
-   keyslot. `--registry-only` skips the LUKS keyslot.
+   keyslot. `--registry-only` skips the LUKS keyslot. If the disk already has a
+   passphrase or the recovery key needs to unlock the volume for the keyslot edit,
+   add `--unlock-key-file PATH` (or enter the recovery key/passphrase at the TTY
+   prompt).
 
 5. Revoke old credentials and wipe old keyslots (FIDO2 keys and, after recording a new
    recovery key, the old recovery slot). Never wipe the last remaining slot.

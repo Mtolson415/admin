@@ -26,9 +26,17 @@ The `SecImp` rewrite replaces the 0.1.0 launcher/`setup.py` account model.
   release-gate helper (`scripts/hardware-smoke.py`).
 - Virtual CTAP2/FIDO2 key (`tools/virtual_fido.py`) with CTAPHID framing, minimal
   CBOR, discoverable ES256 credentials, touch approve/deny/timeout, credential
-  persistence, and a `/dev/uhid` backend; optional integration tests drive the real
-  `python-fido2` backend against it (CI installs `fido2`), plus a VM/uhid runbook
-  (`docs/virtual-key-testing.md`).
+  persistence, `hmac-secret` and CTAP PIN protocol 1 key agreement (enough for real
+  `systemd-cryptenroll`/`systemd-cryptsetup` LUKS flows), and a `/dev/uhid` backend;
+  optional integration tests drive the real `python-fido2` backend against it (CI
+  installs `fido2`), plus a VM/uhid runbook (`docs/virtual-key-testing.md`).
+- LUKS operations (`admind-provision apply`, `admind-luks`, `admind-recover`) supply the
+  existing LUKS passphrase via a root-only temporary `--unlock-key-file` (prompted or
+  passed as `--unlock-key-file`), fixing a real systemd-cryptenroll prompt hang on
+  non-interactive runs.
+- Validated the uhid virtual key in a Fedora 45 Cloud VM with real python-fido2 2.2.1,
+  libfido2 1.17, systemd 262: FIDO2/recovery enrollment, `systemd-cryptsetup` unlock,
+  `admind-keys`, `admind-luks`, and the full broker/client path.
 
 ### Changed
 

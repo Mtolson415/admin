@@ -151,9 +151,12 @@ command on every push and pull request and installs `fido2` so the virtual-key t
 drive the real `python-fido2` backend.
 
 For a stronger integration tier, `tools/virtual_fido.py` is a virtual CTAP2/FIDO2 key
-(CTAPHID framing, CBOR, discoverable credentials, `uhid` backend) that real
-`python-fido2`, `libfido2`, and `systemd-cryptenroll` see as a touch-only security key
-inside a Fedora VM. See [docs/virtual-key-testing.md](docs/virtual-key-testing.md).
+(CTAPHID framing, CBOR, discoverable credentials, hmac-secret/PIN-protocol-1 key
+agreement, `uhid` backend) that real `python-fido2`, `libfido2`, and
+`systemd-cryptenroll` see as a touch-only security key inside a Fedora VM. It has been
+exercised in a Fedora 45 Cloud VM against real systemd 262/libfido2 1.17 for FIDO2 and
+recovery enrollment, `systemd-cryptsetup` LUKS unlock, and the full broker/client path.
+See [docs/virtual-key-testing.md](docs/virtual-key-testing.md).
 Physical-key hardware validation remains a separate gate, assisted by
 `scripts/hardware-smoke.py`.
 

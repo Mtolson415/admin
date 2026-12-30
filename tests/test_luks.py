@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -33,6 +34,13 @@ class LuksToolTests(unittest.TestCase):
         events = audit.read(self.audit_path)
         self.assertEqual(events[-1]["event"], "key.luks_enroll")
         self.assertEqual(events[-1]["slots"], ["2"])
+
+    def test_unlock_key_file_is_passed_and_removed(self):
+        new = self.tool.enroll(label="unlock-test", unlock_key=b"existing-passphrase")
+        self.assertEqual(new, ["2"])
+        call = [c[0] for c in self.system.calls if c[0][0] == "systemd-cryptenroll"][-1]
+        unlock = [a for a in call if a.startswith("--unlock-key-file=")][0].split("=", 1)[1]
+        self.assertFalse(os.path.exists(unlock))
 
     def test_wipe_slot_and_last_slot_guard(self):
         remaining = self.tool.wipe_slot("0")

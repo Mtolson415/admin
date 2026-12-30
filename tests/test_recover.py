@@ -70,6 +70,14 @@ class RecoveryToolTests(unittest.TestCase):
         result = self.tool.enroll("new key")
         self.assertEqual(result["luks_slots"], ["2"])
 
+    def test_enroll_passes_unlock_key_to_luks(self):
+        tool = RecoveryTool(self.adapter, device="/dev/nvme0n1p3",
+                            backend_factory=lambda: self.backend, unlock_key=b"recovery-pass")
+        result = tool.enroll("unlocked key")
+        self.assertEqual(result["luks_slots"], ["2"])
+        calls = [c[0] for c in self.system.calls if c[0][0] == "systemd-cryptenroll"]
+        self.assertTrue(any("--unlock-key-file=" in a for a in calls[-1]), calls[-1])
+
     def test_enroll_registry_only(self):
         tool = RecoveryTool(self.adapter, device=None, backend_factory=lambda: self.backend)
         result = tool.enroll("new key")

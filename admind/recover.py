@@ -20,10 +20,11 @@ class RecoveryError(RuntimeError):
 
 
 class RecoveryTool:
-    def __init__(self, adapter, *, device=None, backend_factory=None, audit_path=None):
+    def __init__(self, adapter, *, device=None, backend_factory=None, audit_path=None, unlock_key=None):
         self.adapter = adapter
         self.device = device
         self.backend_factory = backend_factory
+        self.unlock_key = unlock_key
         self.audit_path = audit_path if audit_path is not None else adapter.audit_path()
 
     def _audit(self, event, **fields):
@@ -60,7 +61,9 @@ class RecoveryTool:
         if with_luks and self.device:
             try:
                 before = set(self.adapter.luks_slots(self.device))
-                self.adapter.luks_enroll_fido2(self.device, label=label)
+                self.adapter.luks_enroll_fido2(
+                    self.device, label=label, unlock_key=self.unlock_key,
+                )
                 after = set(self.adapter.luks_slots(self.device))
                 luks_slots = sorted(after - before)
                 if not luks_slots:
@@ -78,7 +81,7 @@ class RecoveryTool:
             if self.device:
                 after = {str(s) for s in self.adapter.luks_slots(self.device)}
                 for slot in sorted(after - {str(s) for s in before_slots}):
-                    self.adapter.luks_wipe_slot(self.device, slot)
+                    self.adapter.luks_wipe_slot(self.device, slot, unlock_key=self.unlock_key)
         except Exception:
             pass
         try:
@@ -106,7 +109,7 @@ class RecoveryTool:
             raise RecoveryError(f"LUKS keyslot {slot} does not exist")
         if len(slots) <= 1 and not force:
             raise RecoveryError("refusing to wipe the last LUKS keyslot (use --force to override)")
-        self.adapter.luks_wipe_slot(self.device, slot)
+        self.adapter.luks_wipe_slot(self.device, slot, unlock_key=self.unlock_key)
         remaining = sorted({str(s) for s in self.adapter.luks_slots(self.device)})
         self._audit("recovery.wipe_slot", device=self.device, slot=slot, remaining=remaining)
         return remaining
@@ -119,6 +122,8 @@ def build_parser():
     )
     parser.add_argument("--root", default="/", help="mounted installed root (default /)")
     parser.add_argument("--device", default=None, help="LUKS backing device for slot operations")
+    parser.add_argument("--unlock-key-file", default=None,
+                        help="file containing the recovery key or existing LUKS passphrase (prompted if omitted in a TTY)")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list", help="list enrolled broker credentials (and LUKS slots with --device)")
     p_enroll = sub.add_parser("enroll", help="enroll a new FIDO2 key (touch twice)")
@@ -150,7 +155,16 @@ def main(argv=None, *, allow_non_root=False):
     if os.geteuid() != 0 and not allow_non_root:
         parser.error("admind-recover must run as root from a trusted medium")
     adapter = FedoraAdapter(root=args.root)
-    tool = RecoveryTool(adapter, device=args.device)
+    unlock_key = None
+    if args.unlock_key_file:
+        import getpass
+        with open(args.unlock_key_file, "rb") as handle:
+            unlock_key = handle.read() or None
+    elif args.command in ("enroll", "wipe-slot") and sys.stdin.isatty():
+        import getpass
+        secret = getpass.getpass("LUKS recovery key or existing passphrase (to change keyslots): ")
+        unlock_key = secret.encode("utf-8") if secret else None
+    tool = RecoveryTool(adapter, device=args.device, unlock_key=unlock_key)
     try:
         if args.command == "list":
             print(json.dumps(tool.list(), indent=2, sort_keys=True))

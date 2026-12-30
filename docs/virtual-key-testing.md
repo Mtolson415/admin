@@ -10,10 +10,45 @@ What it implements:
 - CTAPHID framing over 64-byte HID reports: INIT, PING, CBOR, ERROR.
 - CTAP2 `getInfo`, `makeCredential` (discoverable ES256 credentials),
   `getAssertion` (allow list, resident credentials, signature counters).
+- `hmac-secret` extension, including CTAP PIN protocol 1 key agreement
+  (`clientPIN getKeyAgreement`), encrypted salts/outputs, and `pinUvAuthParam`
+  verification -- required by `systemd-cryptenroll`/libfido2 for LUKS.
 - Touch policy `--touch approve|deny|timeout`. `approve` auto-confirms presence:
   it validates protocol and policy paths, not a physical touch sensor.
 - Optional `/dev/uhid` backend that presents the authenticator to the guest as a
   real `/dev/hidraw*` FIDO HID device.
+
+## Validated in a Fedora 45 Cloud VM (2026-12-30)
+
+Run as root inside a KVM Fedora 45 Cloud guest with `python3-fido2` 2.2.1,
+libfido2 1.17.0, systemd 262, SELinux enforcing, and `--touch approve`:
+
+- `CtapHidDevice.list_devices()` found the uhid key as `/dev/hidraw0`
+  (`ID_FIDO_TOKEN=1`, `uaccess`/`security-device` tags) and the real
+  `admind.fido2_backend.Fido2Authenticator` enrolled a credential, produced an
+  assertion, and `admind.protocol.verify_assertion` verified it.
+- `admind-keys enroll --no-prompt` enrolled a broker credential through uhid.
+- `systemd-cryptenroll --fido2-device=auto --fido2-with-user-presence=yes
+  --fido2-with-user-verification=no` enrolled a real `systemd-fido2` LUKS2 token;
+  `--recovery-key` enrolled `systemd-recovery`; `cryptsetup luksDump
+  --dump-json-metadata` confirmed tokens with `"keyslots": [...]` (matching
+  `admind.doctor.token_keyslots` and `FedoraAdapter.luks_slots/luks_tokens`).
+- `FedoraAdapter.luks_enroll_recovery`, `verify_recovery_key`,
+  `luks_enroll_fido2` and `luks_wipe_slot` worked on the loopback LUKS image using
+  temporary `--unlock-key-file` arguments.
+- `systemd-cryptsetup attach ... fido2-device=auto,headless=true` unlocked the
+  LUKS2 volume using the virtual key's `hmac-secret` assertion.
+- `admind.broker` + `admind.client` ran end-to-end as root with the uhid key:
+  exact command shown, auto-touched, `/usr/bin/id -u` returned 0, shell exit code 7
+  propagated, and audit records written.
+- `admind-provision plan --user fedora` correctly refused the non-LUKS cloud root.
+
+Not covered by that run: full `admind-provision apply` (the cloud root is not
+LUKS2), SELinux context drift on installed paths, and boot-time initramfs unlock.
+A free-text existing LUKS passphrase must be supplied to `admind-provision apply`
+and to mutating `admind-luks`/`admind-recover` commands (`--unlock-key-file` or the
+TTY prompt); on the loopback image the key file was used as the existing unlock
+secret.
 
 ## Tier 1: real python-fido2 in-process (no root)
 
@@ -62,9 +97,9 @@ admin /usr/bin/id -u
 truncate -s 256M /var/tmp/admind-luks.img
 head -c 64 /dev/urandom | base64 > /var/tmp/luks-pass.txt
 cryptsetup luksFormat --type luks2 --batch-mode --key-file /var/tmp/luks-pass.txt /var/tmp/admind-luks.img
-systemd-cryptenroll --fido2-device=auto --fido2-with-user-presence=yes \
-  --fido2-with-user-verification=no /var/tmp/admind-luks.img
-systemd-cryptenroll --recovery-key /var/tmp/admind-luks.img
+systemd-cryptenroll --unlock-key-file=/var/tmp/luks-pass.txt --fido2-device=auto \
+  --fido2-with-user-presence=yes --fido2-with-user-verification=no /var/tmp/admind-luks.img
+systemd-cryptenroll --unlock-key-file=/var/tmp/luks-pass.txt --recovery-key /var/tmp/admind-luks.img
 cryptsetup luksDump --dump-json-metadata /var/tmp/admind-luks.img
 cryptsetup open --test-passphrase --key-file /var/tmp/luks-pass.txt /var/tmp/admind-luks.img
 cryptsetup open --test-passphrase --key-file - /var/tmp/admind-luks.img   # touch, empty passphrase fails

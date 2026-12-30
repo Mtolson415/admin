@@ -109,7 +109,7 @@ class CliTests(ProvisionTestBase):
             code, out, err = self._call(
                 provision_main.main, ["apply", "--user", "alice", "--keys", "1"],
                 inputs=["APPLY", self.system.recovery_key, "WIPE"],
-                secrets=["grub-secret", "grub-secret"],
+                secrets=["luks-pass", "grub-secret", "grub-secret"],
                 allow_non_root=None,
             )
         self.assertEqual(code, 0, err)

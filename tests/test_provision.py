@@ -209,7 +209,7 @@ class FakeSystem:
 class FakeConsole:
     def __init__(self, answers=None, secrets=None):
         self.answers = list(answers or [])
-        self.secrets = list(secrets or ["grub-secret", "grub-secret"])
+        self.secrets = list(secrets or ["luks-pass", "grub-secret", "grub-secret"])
         self.output = []
 
     def print(self, text=""):
@@ -443,6 +443,28 @@ class ApplyTests(ProvisionTestBase):
         self.assertEqual(manifest["phase"], "committed")
         self.assertEqual(sorted(manifest["luks_old_slots_wiped"]), ["0", "1"])
         self.assertIn("firmware administrator password", "\n".join(result["checklist"]))
+
+    def test_apply_uses_temporary_unlock_key_file_for_luks(self):
+        self._apply(keys_count=2)
+        cryptenroll = [call[0] for call in self.system.calls if call[0][0] == "systemd-cryptenroll"]
+        self.assertTrue(cryptenroll)
+        unlock_paths = []
+        for argv in cryptenroll:
+            unlock = [a for a in argv if a.startswith("--unlock-key-file=")]
+            self.assertEqual(len(unlock), 1, argv)
+            unlock_paths.append(unlock[0].split("=", 1)[1])
+            self.assertFalse(os.path.exists(unlock_paths[-1]), "temporary unlock file was not removed")
+        # 2 FIDO2 enrollments + recovery + 2 old-slot wipes all used an unlock file.
+        self.assertEqual(len(cryptenroll), 5)
+        self.assertTrue(len(set(unlock_paths)) >= 4, unlock_paths)
+
+    def test_apply_requires_existing_luks_passphrase(self):
+        console = FakeConsole(answers=[], secrets=["", "grub-secret", "grub-secret"])
+        with self.assertRaises(ProvisionError) as ctx:
+            self._apply(console=console)
+        self.assertIn("existing LUKS passphrase", str(ctx.exception))
+        self.assertFalse(self.adapter.state_exists())
+        self.assertEqual(self.system.fido2_enrollments, 0)
 
     def test_apply_single_key_and_aborts_when_existing_slots_not_wiped(self):
         console = self._console(answers=[self.system.recovery_key, "no"])

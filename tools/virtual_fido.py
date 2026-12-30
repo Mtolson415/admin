@@ -16,6 +16,7 @@ physical sensor.
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -48,6 +49,11 @@ CTAP2_ERR_OPERATION_DENIED = 0x27
 CTAP2_ERR_USER_ACTION_TIMEOUT = 0x2A
 CTAP2_ERR_UNSUPPORTED_OPTION = 0x2B
 CTAP2_ERR_NO_CREDENTIALS = 0x2E
+CTAP2_ERR_PIN_AUTH_INVALID = 0x33
+CTAP2_ERR_PIN_NOT_SET = 0x35
+CTAP2_CMD_CLIENT_PIN = 0x06
+PIN_SUBCMD_GET_RETRIES = 0x01
+PIN_SUBCMD_GET_KEY_AGREEMENT = 0x02
 CTAP2_CMD_MAKE_CREDENTIAL = 0x01
 CTAP2_CMD_GET_ASSERTION = 0x02
 CTAP2_CMD_GET_INFO = 0x04
@@ -215,6 +221,7 @@ class VirtualAuthenticator:
         )
         self.credentials = []
         self.lock = threading.Lock()
+        self.key_agreement_private = None
         self.credentials_path = Path(credentials_path) if credentials_path else None
         if self.credentials_path and self.credentials_path.exists():
             self._load()
@@ -235,6 +242,9 @@ class VirtualAuthenticator:
                 },
                 "d": int(item["d"], 16),
                 "sign_count": int(item.get("sign_count", 0)),
+                "hmac_secret": (
+                    bytes.fromhex(item["hmac_secret"]) if item.get("hmac_secret") else None
+                ),
             })
 
     def _save(self):
@@ -252,6 +262,8 @@ class VirtualAuthenticator:
                 },
                 "d": f"{entry['d']:064x}",
                 "sign_count": entry["sign_count"],
+                **({"hmac_secret": entry["hmac_secret"].hex()}
+                   if entry.get("hmac_secret") else {}),
             } for entry in self.credentials],
         }
         self.credentials_path.parent.mkdir(parents=True, exist_ok=True)
@@ -292,6 +304,7 @@ class VirtualAuthenticator:
     def get_info(self):
         return {
             1: ["FIDO_2_0", "FIDO_2_1"],
+            2: ["hmac-secret"],
             3: self.aaguid,
             4: {"rk": True, "up": True, "plat": False},
             5: 1200,
@@ -312,6 +325,8 @@ class VirtualAuthenticator:
             raise Ctap2Error(CTAP2_ERR_UNSUPPORTED_ALGORITHM, "only ES256 is supported")
         rp_id = str(params[2]["id"])
         user = self._user_dict(params[3])
+        extensions = params.get(6) or {}
+        want_hmac = bool(extensions.get("hmac-secret")) or bool(extensions.get("hmac-secret-mc"))
         with self.lock:
             for descriptor in params.get(5) or []:
                 credential_id = bytes(descriptor.get("id", b""))
@@ -326,19 +341,108 @@ class VirtualAuthenticator:
                 credential_id = secrets.token_bytes(32)
             entry = {
                 "id": credential_id, "rp_id": rp_id, "user": user, "d": d, "sign_count": 0,
+                "hmac_secret": secrets.token_bytes(32) if want_hmac else None,
             }
             self.credentials.append(entry)
             self._save()
+        flags = 0x41 | (0x80 if want_hmac else 0)
+        extension_output = cbor_encode({"hmac-secret": True}) if want_hmac else b""
         auth_data = (
             hashlib.sha256(rp_id.encode("ascii")).digest()
-            + bytes([0x41])
+            + bytes([flags])
             + (0).to_bytes(4, "big")
             + self.aaguid
             + len(credential_id).to_bytes(2, "big")
             + credential_id
             + cbor_encode(self._cose_key(d))
+            + extension_output
         )
         return {1: "none", 2: auth_data, 3: {}}
+
+    @staticmethod
+    def _ecdh_shared(private_scalar, peer_x, peer_y):
+        if not ecdsa.on_curve(peer_x, peer_y):
+            raise Ctap2Error(CTAP2_ERR_INVALID_PARAMETER, "key agreement point is not on curve")
+        point = ecdsa._mul(private_scalar, (peer_x, peer_y))
+        if point is None:
+            raise Ctap2Error(CTAP2_ERR_INVALID_PARAMETER, "key agreement failed")
+        # CTAP PIN protocol 1 KDF: SHA-256 of the raw ECDH x-coordinate.
+        return hashlib.sha256(ecdsa.encode_coordinate(point[0])).digest()
+
+    @staticmethod
+    def _aes_cbc(key, iv, data, encrypt):
+        try:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        except ImportError as exc:  # pragma: no cover - cryptography is a fido2 dependency
+            raise Ctap2Error(CTAP2_ERR_UNSUPPORTED_OPTION, "cryptography is needed for encrypted hmac-secret") from exc
+        cipher = Cipher(algorithms.AES(bytes(key)), modes.CBC(bytes(iv)))
+        ctx = cipher.encryptor() if encrypt else cipher.decryptor()
+        return ctx.update(bytes(data)) + ctx.finalize()
+
+    def _client_pin(self, params):
+        protocol = params.get(1)
+        subcommand = params.get(2)
+        if protocol != 1:
+            raise Ctap2Error(CTAP2_ERR_UNSUPPORTED_OPTION, "only PIN protocol 1 is supported")
+        if subcommand == PIN_SUBCMD_GET_RETRIES:
+            return {3: 8}
+        if subcommand == PIN_SUBCMD_GET_KEY_AGREEMENT:
+            d = secrets.randbelow(ecdsa.N - 1) + 1
+            self.key_agreement_private = d
+            return {1: self._cose_key(d)}
+        if subcommand in (3, 4, 5):
+            raise Ctap2Error(CTAP2_ERR_PIN_NOT_SET, "no PIN is configured on this authenticator")
+        raise Ctap2Error(CTAP2_ERR_UNSUPPORTED_OPTION, "unsupported clientPIN subcommand")
+
+    def _decrypt_hmac_request(self, request):
+        if not isinstance(request, dict):
+            raise Ctap2Error(CTAP2_ERR_INVALID_PARAMETER, "invalid hmac-secret input")
+        if isinstance(request.get(1), dict):
+            # Encrypted hmac-secret (hmac-secret-mc) input:
+            # {1: platform keyAgreement COSE key, 2: encrypted salt, 3: pinUvAuthParam, 4: protocol?}
+            protocol = request.get(4, 1)
+            if protocol != 1:
+                raise Ctap2Error(CTAP2_ERR_UNSUPPORTED_OPTION, "only PIN protocol 1 is supported")
+            platform_key = request[1]
+            encrypted = request.get(2)
+            auth_param = request.get(3)
+            if not isinstance(encrypted, (bytes, bytearray)) or not encrypted or len(encrypted) % 16:
+                raise Ctap2Error(CTAP2_ERR_INVALID_PARAMETER, "invalid encrypted hmac-secret salt")
+            if not isinstance(auth_param, (bytes, bytearray)) or not auth_param:
+                raise Ctap2Error(CTAP2_ERR_INVALID_PARAMETER, "missing pinUvAuthParam")
+            if self.key_agreement_private is None:
+                raise Ctap2Error(CTAP2_ERR_INVALID_PARAMETER, "no key agreement in progress")
+            try:
+                peer_x = int.from_bytes(bytes(platform_key[-2]), "big")
+                peer_y = int.from_bytes(bytes(platform_key[-3]), "big")
+            except (KeyError, TypeError) as exc:
+                raise Ctap2Error(CTAP2_ERR_INVALID_PARAMETER, "invalid platform key agreement key") from exc
+            shared = self._ecdh_shared(self.key_agreement_private, peer_x, peer_y)
+            expected_auth = hmac.new(shared, bytes(encrypted), hashlib.sha256).digest()[:16]
+            if not hmac.compare_digest(expected_auth, bytes(auth_param)):
+                raise Ctap2Error(CTAP2_ERR_PIN_AUTH_INVALID, "pinUvAuthParam does not verify")
+            salt = self._aes_cbc(shared, b"\x00" * 16, encrypted, False)
+            return [salt], shared
+        salt1 = request.get(1, request.get("salt1"))
+        salt2 = request.get(2, request.get("salt2"))
+        if not isinstance(salt1, (bytes, bytearray)) or not salt1:
+            raise Ctap2Error(CTAP2_ERR_INVALID_PARAMETER, "missing hmac-secret salt1")
+        salts = [bytes(salt1)]
+        if salt2 is not None:
+            if not isinstance(salt2, (bytes, bytearray)) or not salt2:
+                raise Ctap2Error(CTAP2_ERR_INVALID_PARAMETER, "invalid hmac-secret salt2")
+            salts.append(bytes(salt2))
+        return salts, None
+
+    def _hmac_secret_outputs(self, secret, salts):
+        outputs = []
+        for salt in salts:
+            if len(salt) >= 64:
+                outputs.append(hmac.new(secret, salt[:32], hashlib.sha256).digest())
+                outputs.append(hmac.new(secret, salt[32:64], hashlib.sha256).digest())
+            else:
+                outputs.append(hmac.new(secret, salt, hashlib.sha256).digest())
+        return b"".join(outputs)
 
     def get_assertion(self, params):
         if 1 not in params or 2 not in params:
@@ -357,16 +461,30 @@ class VirtualAuthenticator:
                 matches = [e for e in matches if e["id"] in allow]
         if not matches:
             raise Ctap2Error(CTAP2_ERR_NO_CREDENTIALS, "no matching credential")
+        extensions_input = params.get(4) or {}
+        hmac_request = extensions_input.get("hmac-secret")
+        entry = matches[-1]
+        extension_output = None
+        if hmac_request is not None:
+            salts, shared_secret = self._decrypt_hmac_request(hmac_request)
+            secret = entry.get("hmac_secret")
+            if secret is None:
+                raise Ctap2Error(CTAP2_ERR_UNSUPPORTED_OPTION, "credential has no hmac-secret")
+            output = self._hmac_secret_outputs(secret, salts)
+            if shared_secret is not None:
+                output = self._aes_cbc(shared_secret, b"\x00" * 16, output, True)
+            extension_output = cbor_encode({"hmac-secret": output})
         self._check_touch("getAssertion")
         with self.lock:
-            entry = matches[-1]
             entry["sign_count"] += 1
             sign_count = entry["sign_count"]
             self._save()
+        flags = 0x01 | (0x80 if extension_output is not None else 0)
         auth_data = (
             hashlib.sha256(rp_id.encode("ascii")).digest()
-            + bytes([0x01])
+            + bytes([flags])
             + sign_count.to_bytes(4, "big")
+            + (extension_output or b"")
         )
         signature = ecdsa.sign_sha256(entry["d"], auth_data + client_data_hash)
         return {
@@ -374,15 +492,17 @@ class VirtualAuthenticator:
             2: auth_data,
             3: signature,
             4: {
-                1: entry["user"]["id"],
-                2: entry["user"]["name"],
-                3: entry["user"]["displayName"],
+                "id": entry["user"]["id"],
+                "name": entry["user"]["name"],
+                "displayName": entry["user"]["displayName"],
             },
         }
 
     def handle_cbor_command(self, command, payload):
         try:
             params = cbor_decode(payload) if payload else {}
+            if os.environ.get("VIRTUAL_FIDO_DEBUG"):
+                print(f"virtual_fido: cmd={command:#x} params={params!r}", file=sys.stderr, flush=True)
             if not isinstance(params, dict):
                 raise Ctap2Error(CTAP2_ERR_INVALID_PARAMETER, "CBOR request must be a map")
             if command == CTAP2_CMD_GET_INFO:
@@ -391,6 +511,8 @@ class VirtualAuthenticator:
                 result = self.make_credential(params)
             elif command == CTAP2_CMD_GET_ASSERTION:
                 result = self.get_assertion(params)
+            elif command == CTAP2_CMD_CLIENT_PIN:
+                result = self._client_pin(params)
             else:
                 raise Ctap2Error(CTAP2_ERR_INVALID_COMMAND, "unsupported command")
             return cbor_encode(result)
@@ -619,7 +741,16 @@ def run_uhid(key, path="/dev/uhid", **kwargs):
             if kind == UHID_OUTPUT:
                 report = parse_uhid_output(event)
                 if report:
-                    for response in key.handle_packet(report):
+                    if os.environ.get("VIRTUAL_FIDO_DEBUG"):
+                        print(f"virtual_fido: out {report[:20].hex()}", file=sys.stderr, flush=True)
+                    try:
+                        responses = key.handle_packet(report)
+                    except Exception as exc:
+                        print(f"virtual_fido: handler error {exc!r}", file=sys.stderr, flush=True)
+                        raise
+                    for response in responses:
+                        if os.environ.get("VIRTUAL_FIDO_DEBUG"):
+                            print(f"virtual_fido: in {response[:20].hex()} len={len(response)}", file=sys.stderr, flush=True)
                         os.write(fd, uhid_input2_event(response))
     finally:
         os.close(fd)

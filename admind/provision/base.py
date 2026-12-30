@@ -299,7 +299,7 @@ class Provisioner:
         lines.extend([
             f"1. Install admind broker, client, units and config under {prefix} (request uid {user_info['uid']}).",
             f"2. Enroll {key_count} FIDO2 key(s): broker credentials plus LUKS2 touch-only keyslots on {ctx['device']}.",
-            "3. Generate a LUKS recovery key, show it once, require typed confirmation and test it.",
+            "3. Ask for the existing LUKS passphrase (to modify keyslots), generate a LUKS recovery key, show it once, require typed confirmation and test it.",
             "4. Start the broker and self-test approval with each enrolled key (/usr/bin/id -u).",
             f"5. Lock root; remove {user_info['name']} from admin-equivalent groups; remove setuid from su/sudo/pkexec.",
             "6. Set a GRUB password and rebuild the GRUB config; install sshd PermitRootLogin no drop-in if sshd is present.",
@@ -323,6 +323,12 @@ class Provisioner:
         a = self.adapter
         user_info = ctx["user"]
         device = ctx["device"]
+        passphrase = self.console.secret(
+            "Existing LUKS passphrase (required to add keyslots; hidden): "
+        )
+        if not passphrase:
+            raise ProvisionError("the existing LUKS passphrase is required to enroll keyslots")
+        unlock_key = passphrase.encode("utf-8")
         state_dir = a.init_state(user_info["name"])
         txn = Transaction(a, state_dir, user_info["name"])
         txn.save()
@@ -359,7 +365,7 @@ class Provisioner:
                     raise ProvisionError(f"could not store credential: {exc}") from exc
                 enrolled_entries.append(entry)
                 before = {str(s) for s in a.luks_slots(device)}
-                a.luks_enroll_fido2(device, label=label)
+                a.luks_enroll_fido2(device, label=label, unlock_key=unlock_key)
                 after = {str(s) for s in a.luks_slots(device)}
                 new_slots = sorted(after - before)
                 if not new_slots:
@@ -370,7 +376,7 @@ class Provisioner:
                 })
 
             before = {str(s) for s in a.luks_slots(device)}
-            recovery_key = a.luks_enroll_recovery(device)
+            recovery_key = a.luks_enroll_recovery(device, unlock_key=unlock_key)
             after = {str(s) for s in a.luks_slots(device)}
             recovery_slots = sorted(after - before)
             if not recovery_slots:
@@ -422,7 +428,7 @@ class Provisioner:
                     raise ProvisionError("provisioning aborted: pre-existing LUKS keyslots were not removed")
                 irreversible = True
                 for slot in old_slots:
-                    a.luks_wipe_slot(device, slot)
+                    a.luks_wipe_slot(device, slot, unlock_key=unlock_key)
                 remaining = {str(s) for s in a.luks_slots(device)} & set(old_slots)
                 if remaining:
                     raise ProvisionError(
