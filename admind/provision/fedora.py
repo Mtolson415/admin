@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -157,6 +158,14 @@ def real_runner(argv, *, check=True, input_text=None, live=False, as_user=None, 
         kwargs["stderr"] = None
     else:
         kwargs["capture_output"] = True
+    # grub2-setpassword calls stty and refuses a pipe on stdin; allocate a PTY
+    # via util-linux `script` while still feeding the password through stdin.
+    if input_text is not None and cmd and Path(cmd[0]).name == "grub2-setpassword":
+        quoted = " ".join(shlex.quote(part) for part in cmd)
+        cmd = ["script", "-qec", quoted, "/dev/null"]
+        kwargs.pop("capture_output", None)
+        kwargs["stdout"] = subprocess.PIPE
+        kwargs["stderr"] = subprocess.PIPE
     proc = subprocess.run(cmd, **kwargs)
     if check and proc.returncode != 0:
         raise ProvisionError(
