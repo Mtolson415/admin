@@ -798,7 +798,9 @@ class FedoraAdapter:
             raise ProvisionError(
                 f"broker self-test failed with exit code {proc.returncode}: {(proc.stderr or '').strip()}"
             )
-        if (proc.stdout or "").strip() != str(user_info["uid"]):
+        # The broker executes approved commands as root, so `/usr/bin/id -u`
+        # must report the root UID rather than the requester's UID.
+        if (proc.stdout or "").strip() != "0":
             raise ProvisionError("broker self-test returned an unexpected uid")
 
     # -- lock-down ---------------------------------------------------------
