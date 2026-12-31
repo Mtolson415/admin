@@ -86,7 +86,7 @@ class FakeSystem:
             self.self_tests.append((as_user, argv, live))
             if self.fail_self_test:
                 return self._ok(["runuser"], check, code=1, err="touch failed")
-            return self._ok(["runuser"], check, out=f"{self.uid}\n")
+            return self._ok(["runuser"], check, out="0\n")
         if cmd == "lsblk":
             return self._ok(argv, check, out=json.dumps(self.lsblk_data))
         if cmd == "restorecon":
