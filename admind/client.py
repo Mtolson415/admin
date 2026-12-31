@@ -468,6 +468,8 @@ def main(argv=None, *, stream=None, socket_path=None, authenticator=None):
     if not args or not args[0]:
         sys.stderr.write(usage())
         return EX_USAGE
+    if stream is None and sys.stdin.isatty() and sys.stdout.isatty():
+        stream = sys
     try:
         return execute(
             args,
