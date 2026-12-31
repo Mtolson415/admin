@@ -248,8 +248,20 @@ def run_pipe(conn, in_stream=None, out_streams=None):
 
     def pump_stdin():
         try:
+            try:
+                fd = in_stream.fileno()
+            except (AttributeError, OSError, ValueError):
+                fd = None
             while not stop.is_set():
-                data = in_stream.read(65536)
+                if fd is not None:
+                    try:
+                        data = os.read(fd, 65536)
+                    except InterruptedError:
+                        continue
+                    except OSError:
+                        break
+                else:
+                    data = in_stream.read(65536)
                 if not data:
                     break
                 sender.put({"type": "input", "data": protocol.b64u_encode(data)})
