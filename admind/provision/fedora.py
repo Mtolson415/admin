@@ -4,11 +4,12 @@ import importlib.util
 import json
 import os
 import re
-import shlex
+import select
 import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from .. import __version__
@@ -144,6 +145,67 @@ class _Result:
         self.stderr = stderr
 
 
+def _run_pty(cmd, input_text, *, timeout=None, check=True):
+    import pty
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(
+        cmd, stdin=slave, stdout=slave, stderr=slave,
+        close_fds=True, start_new_session=True,
+    )
+    os.close(slave)
+    os.set_blocking(master, False)
+    pending = input_text.encode("utf-8")
+    output = bytearray()
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    try:
+        while True:
+            if deadline is not None and time.monotonic() > deadline:
+                proc.kill()
+                proc.wait()
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            try:
+                readable, writable, _ = select.select(
+                    [master], [master] if pending else [], [], 0.1,
+                )
+            except InterruptedError:
+                continue
+            if writable and pending:
+                try:
+                    written = os.write(master, pending)
+                    pending = pending[written:]
+                except OSError:
+                    pending = b""
+            if readable:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    chunk = b""
+                if chunk:
+                    output.extend(chunk)
+            if proc.poll() is not None:
+                try:
+                    while True:
+                        chunk = os.read(master, 4096)
+                        if not chunk:
+                            break
+                        output.extend(chunk)
+                except OSError:
+                    pass
+                break
+    finally:
+        try:
+            os.close(master)
+        except OSError:
+            pass
+    rc = proc.wait()
+    text = output.decode("utf-8", "replace")
+    if check and rc != 0:
+        raise ProvisionError(
+            f"command failed ({rc}): {' '.join(cmd)}: {text.strip()}"
+        )
+    return _Result(rc, text, "")
+
+
 def real_runner(argv, *, check=True, input_text=None, live=False, as_user=None, timeout=None):
     cmd = [str(part) for part in argv]
     if as_user is not None:
@@ -158,14 +220,11 @@ def real_runner(argv, *, check=True, input_text=None, live=False, as_user=None, 
         kwargs["stderr"] = None
     else:
         kwargs["capture_output"] = True
-    # grub2-setpassword calls stty and refuses a pipe on stdin; allocate a PTY
-    # via util-linux `script` while still feeding the password through stdin.
+    # grub2-setpassword calls stty and refuses a pipe on stdin. Run it on a
+    # small PTY so the password prompt and terminal checks work without
+    # relying on the external `script` utility.
     if input_text is not None and cmd and Path(cmd[0]).name == "grub2-setpassword":
-        quoted = " ".join(shlex.quote(part) for part in cmd)
-        cmd = ["script", "-qec", quoted, "/dev/null"]
-        kwargs.pop("capture_output", None)
-        kwargs["stdout"] = subprocess.PIPE
-        kwargs["stderr"] = subprocess.PIPE
+        return _run_pty(cmd, input_text, timeout=timeout, check=check)
     proc = subprocess.run(cmd, **kwargs)
     if check and proc.returncode != 0:
         raise ProvisionError(
